@@ -134,6 +134,7 @@ class ChatCompletions {
           }
         : { type: "text", text };
       const seen = new Set();
+      let counter = 0;
       for (let i = 0; i < 20; i++) {
         this.arm();
         if (!dialogue) {
@@ -213,8 +214,9 @@ class ChatCompletions {
         )
           throw Error("Unsupported tool request.");
         const call = message.tool_calls[0];
-        if (typeof call.id !== "string" || seen.has(call.id))
-          throw Error("Paused · Duplicate tool request.");
+        const raw = call.id;
+        if (typeof raw !== "string" || seen.has(raw))
+          call.id = `opensky-${i}-${counter++}`;
         seen.add(call.id);
         let parsed;
         try {

@@ -335,3 +335,58 @@ test("a stream that outlasts the request deadline reports a timeout", async () =
   await client.ask("What is on screen?");
   assert.deepEqual(errors, ["Custom gateway 响应超时。请重试。"]);
 });
+
+test("a provider that reuses a fixed tool_call id runs both calls and keeps ids paired", async () => {
+  const errors = [],
+    actions = [],
+    answers = [],
+    bodies = [];
+  const args = JSON.stringify({ steps: [{ action: "scroll", dy: 90 }] });
+  let turn = 0;
+  const client = makeClient(async (url, init) => {
+    bodies.push(JSON.parse(init.body));
+    const message =
+      ++turn <= 2
+        ? {
+            role: "assistant",
+            tool_calls: [
+              {
+                id: "call_0",
+                type: "function",
+                function: { name: "desktop", arguments: args },
+              },
+            ],
+          }
+        : { role: "assistant", content: "Done" };
+    return Response.json({ choices: [{ message }] });
+  }, errors);
+  client.act = async (steps) => actions.push(steps);
+  client.done = (answer) => answers.push(answer);
+  await client.ask("Scroll down twice please");
+
+  // The reused id must not pause the run: both tool calls execute once, then
+  // the plain-text reply ends the loop without resending or hanging.
+  assert.deepEqual(errors, []);
+  assert.deepEqual(answers, ["Done"]);
+  assert.deepEqual(actions, [
+    [{ action: "scroll", dy: 90 }],
+    [{ action: "scroll", dy: 90 }],
+  ]);
+  assert.equal(bodies.length, 3);
+
+  // In every follow-up request the assistant call and its tool result share
+  // one id, and the reused id was re-keyed to a fresh runtime id on turn two.
+  const ids = [];
+  for (const body of [bodies[1], bodies[2]]) {
+    const assistant = body.messages
+      .filter((m) => m.role === "assistant" && m.tool_calls)
+      .at(-1);
+    const result = body.messages.filter((m) => m.role === "tool").at(-1);
+    assert.ok(assistant);
+    assert.ok(result);
+    assert.equal(assistant.tool_calls[0].id, result.tool_call_id);
+    ids.push(assistant.tool_calls[0].id);
+  }
+  assert.notEqual(ids[0], ids[1]);
+  assert.match(ids[1], /^opensky-/);
+});
