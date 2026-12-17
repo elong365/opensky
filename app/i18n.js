@@ -423,6 +423,7 @@ const korean = {
   Normal: "보통",
   Fast: "빠름",
   "Live conversation": "실시간 대화",
+  "Disable model thinking": "모델 사고 비활성화",
   "Your voice and screen go to {service} while you talk":
     "말하는 동안 음성과 화면이 {service}(으)로 전송됩니다",
   "Follows along as you talk. Costs more.":
@@ -497,11 +498,6 @@ const korean = {
     "요청과 함께 {service}(으)로 전송됩니다. 비밀번호는 입력하지 마세요.",
   Save: "저장",
   "Check every day": "매일 확인",
-  "Opensky checks for updates": "Opensky가 업데이트를 확인합니다",
-  "Once a day, it asks GitHub if there’s a new version. GitHub sees your internet address, but nothing you say or do.":
-    "하루에 한 번 GitHub에 새 버전이 있는지 확인합니다. GitHub에는 인터넷 주소만 보이고, 말하거나 하는 일은 전달되지 않습니다.",
-  "Keep on": "계속 켜 두기",
-  "Turn off": "끄기",
   "Check now": "지금 확인",
   "switching keyboards": "키보드 전환",
   "Hold Control, Option or Command and press another key with it.":
@@ -1136,6 +1132,7 @@ const simplifiedChinese = {
   Normal: "标准",
   Fast: "快速",
   "Live conversation": "实时对话",
+  "Disable model thinking": "禁用模型思考",
   "Your voice and screen go to {service} while you talk":
     "说话时，你的声音和屏幕会发送给 {service}",
   "Follows along as you talk. Costs more.": "在你说话时实时跟进。费用更高。",
@@ -1205,11 +1202,6 @@ const simplifiedChinese = {
     "会随你的请求发送给 {service}。请勿填写密码。",
   Save: "保存",
   "Check every day": "每天检查",
-  "Opensky checks for updates": "Opensky 会检查更新",
-  "Once a day, it asks GitHub if there’s a new version. GitHub sees your internet address, but nothing you say or do.":
-    "每天向 GitHub 询问一次是否有新版本。GitHub 能看到你的网络地址，但看不到你说了什么或做了什么。",
-  "Keep on": "保持开启",
-  "Turn off": "关闭",
   "Check now": "立即检查",
   "switching keyboards": "切换输入法",
   "Hold Control, Option or Command and press another key with it.":
@@ -1896,6 +1888,7 @@ const traditionalChinese = {
   Normal: "標準",
   Fast: "快速",
   "Live conversation": "即時對話",
+  "Disable model thinking": "停用模型思考",
   "Your voice and screen go to {service} while you talk":
     "說話時，你的聲音和螢幕會傳送給 {service}",
   "Follows along as you talk. Costs more.": "在你說話時即時跟進。費用較高。",
@@ -1966,11 +1959,6 @@ const traditionalChinese = {
     "會隨你的請求傳送給 {service}。請勿填寫密碼。",
   Save: "儲存",
   "Check every day": "每天檢查",
-  "Opensky checks for updates": "Opensky 會檢查更新",
-  "Once a day, it asks GitHub if there’s a new version. GitHub sees your internet address, but nothing you say or do.":
-    "每天向 GitHub 詢問一次是否有新版本。GitHub 能看到你的網路位址，但看不到你說了什麼或做了什麼。",
-  "Keep on": "保持開啟",
-  "Turn off": "關閉",
   "Check now": "立即檢查",
   "switching keyboards": "切換輸入法",
   "Hold Control, Option or Command and press another key with it.":

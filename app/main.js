@@ -81,8 +81,9 @@ const { OnDevice } = require("./on-device");
 const { Setup } = require("./setup-window");
 const { Presence } = require("./presence");
 const { normalizeBaseUrl } = require("./gateway-url");
+const thinking = require("./thinking");
 const { Updates } = require("./updates");
-const { permissions, requestMicrophone, OldAccess } = require("./permissions");
+const { permissions, requestMicrophone } = require("./permissions");
 const { compact, BarBounds } = require("./bar-bounds");
 const { Visibility, watchActiveWindow } = require("./visibility");
 const { Guard, needsReview } = require("./controls/guard");
@@ -453,20 +454,6 @@ const updates = new Updates({
   },
 });
 let updateProgress = "";
-// Name GitHub before the first daily check. The bar shows this only when it
-// has nothing else to say, so it comes back until someone answers.
-function tellAboutUpdates() {
-  if (waylandOnly || !config.onboarded || setup?.active) return;
-  if (!updates.shouldTell(config.automaticUpdates)) return;
-  ui("offer", {
-    title: tr("Opensky checks for updates"),
-    text: tr(
-      "Once a day, it asks GitHub if there’s a new version. GitHub sees your internet address, but nothing you say or do.",
-    ),
-    left: { label: tr("Turn off"), act: "daily:off" },
-    right: { label: tr("Keep on"), act: "daily:on" },
-  });
-}
 async function checkForUpdates() {
   await updates.check();
 }
@@ -476,6 +463,16 @@ function write(next) {
 }
 // The text of a setting's window never decides more than that setting.
 function change(name, value) {
+  // Thinking is remembered per API root, not as one global flag. The toggle
+  // writes only the mapped entry for the currently connected custom root.
+  if (name === "disableThinking") {
+    if (typeof value !== "boolean")
+      throw Error("That setting couldn’t be changed.");
+    write(thinking.setDisabled(config, config.customBaseUrl, value));
+    stop();
+    refreshSettings();
+    return settings();
+  }
   const next = setOption(config, name, value);
   // Sharing names is a choice for the current AI. Voice off means off.
   if (name === "voice" && !value) next.autoListen = false;
@@ -507,7 +504,7 @@ function settings() {
   return {
     version: app.getVersion(),
     packaged: app.isPackaged,
-    automaticUpdates: config.automaticUpdates === true,
+    automaticUpdates: !!config.automaticUpdates,
     updateProgress,
     provider: connection,
     configured: configured(),
@@ -516,6 +513,7 @@ function settings() {
     locale,
     credentials: credentials(config, providerEnv),
     customBaseUrl: config.customBaseUrl || "",
+    disableThinking: thinking.disabled(config, config.customBaseUrl),
     // Who turns speech into text: this computer or the AI itself.
     hears: hearsDirectly() ? "ai" : "here",
     language: languageCode(config.language),
@@ -626,8 +624,6 @@ handle("setup", async (action, value) => {
     write(next);
     setup.close();
     refreshSettings();
-    // They’ve read enough for now. Mention update checks next time.
-    updates.later = true;
     return show();
   }
 });
@@ -772,17 +768,7 @@ const openMicrophone = () =>
   shell.openExternal(
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
   );
-const oldAccess =
-  mac && app.isPackaged
-    ? new OldAccess(path.join(process.resourcesPath, "../Info.plist"))
-    : null;
 handle("permissions", async (action) => {
-  // Only for something that's off, and only after a press on its button.
-  const off = { input: "allow", screen: "allow", mic: "settings" }[action];
-  const cleared =
-    off && oldAccess && permissionState()[action] === off
-      ? await oldAccess.clear(action)
-      : false;
   if (action === "input" && mac) {
     systemPreferences.isTrustedAccessibilityClient(true);
     if (!systemPreferences.isTrustedAccessibilityClient(false))
@@ -799,11 +785,7 @@ handle("permissions", async (action) => {
   if (action === "askMic" && mac)
     await requestMicrophone(systemPreferences, null).catch(() => {});
   if (action === "mic" && mac)
-    // With the old entry gone, macOS can ask again in its own window.
-    await requestMicrophone(
-      systemPreferences,
-      cleared && permissionState().mic === "allow" ? null : openMicrophone,
-    ).catch(() => {});
+    await requestMicrophone(systemPreferences, openMicrophone).catch(() => {});
   if (action === "mic" && process.platform === "win32")
     shell.openExternal("ms-settings:privacy-microphone");
   if (action === "help" && linux)
@@ -900,7 +882,6 @@ async function show() {
   bar.focus();
   ui("focus");
   if (waylandOnly && previous?.error) problem(previous.error.message);
-  tellAboutUpdates();
 }
 // The bar stays above other windows, so it would cover GNOME's dialog.
 async function share() {
@@ -1498,7 +1479,13 @@ function connect() {
     tr: trace,
     provider: mode,
     model: modelSettings(config, providerEnv)[mode],
-    ...(mode === "custom" ? { baseUrl: config.customBaseUrl } : {}),
+    ...(mode === "custom"
+      ? {
+          baseUrl: config.customBaseUrl,
+          disableThinkingRoots: config.disableThinkingRoots,
+          disableThinking: thinking.disabled(config, config.customBaseUrl),
+        }
+      : {}),
     ...(mode === "here" ? { server: () => onDevice.start() } : {}),
     speed: config.speed,
     selected: (model) => {
@@ -1824,13 +1811,6 @@ ipcMain.on("next", (event, act) => {
   confirmUpdate = null;
   answer?.(act === "update");
   if (waylandOnly) return;
-  if (act === "daily:later") return void (updates.later = true);
-  if (act === "daily:on" || act === "daily:off") {
-    // An old message must not undo a choice made in Settings since.
-    if (typeof config.automaticUpdates !== "boolean")
-      change("automaticUpdates", act === "daily:on");
-    return;
-  }
   if (act.startsWith("setup:")) return setup.open(act.slice(6));
   if (act === "listen") return ui("listen");
   if (act !== "retry" && act !== "carry") return;
@@ -2025,6 +2005,9 @@ else
     useConnectorFolder(path.join(app.getPath("userData"), "connector"));
     // Voice works with every model here. Keep the choice of anyone who made one.
     if (whisper) config = { localVoice: true, ...config };
+    // Older builds kept thinking as one global boolean. Fold it into the map
+    // for the root it was saved with, so switching roots cannot inherit it.
+    config = thinking.migrate(config);
     session.defaultSession.setDisplayMediaRequestHandler(
       async (req, callback) => {
         if (waylandOnly || req.frame !== bar.webContents.mainFrame)
