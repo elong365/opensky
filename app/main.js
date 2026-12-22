@@ -1027,7 +1027,7 @@ function arm() {
       }
       if (id !== monitor) return;
       if (bar.isDestroyed()) return disarm();
-      if (moved(current) || driver.typing() || bar.isFocused()) {
+      if (moved(current) || driver.typing() || (!voice && bar.isFocused())) {
         live?.interrupt();
         finish(tr("Paused. You took over."), "paused");
       }
@@ -1199,7 +1199,7 @@ async function execute(steps, localOnly, resolveStep) {
     if (token !== epoch) throw Error("Cancelled");
     if (
       movedDuringAction(mode, last, current) ||
-      bar.isFocused() ||
+      (!voice && bar.isFocused()) ||
       driver.typing()
     )
       throw Error("Paused · You took control");
