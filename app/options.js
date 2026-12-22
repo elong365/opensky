@@ -10,6 +10,7 @@ const options = {
   localVoice: flag,
   slow: flag,
   shareControls: flag,
+  oneWindow: flag,
   automaticUpdates: flag,
   reviewMode: (value) => ["matters", "all", "never"].includes(value),
   speed: (value) => ["", "priority", "ultrafast"].includes(value),
@@ -24,6 +25,9 @@ const options = {
 function setOption(config, name, value) {
   if (!Object.hasOwn(options, name) || !options[name](value))
     throw Error("That setting couldn’t be changed.");
-  return { ...config, [name]: value };
+  const next = { ...config, [name]: value };
+  // This is their own choice now, so an update leaves it alone.
+  if (name === "reviewMode") next.asksLess = true;
+  return next;
 }
 module.exports = { setOption };

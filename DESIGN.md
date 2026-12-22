@@ -120,7 +120,7 @@ With Reduce Motion on, things appear in place, the sky doesn’t move, and the v
 
 ### Icons
 
-Draw icons on a 24 px grid with a 1.8 px rounded line and no fill. Always pair an icon with words, except for these four: microphone, stop, back and settings. Those still need an accessible name.
+Draw icons on a 24 px grid with a 1.8 px rounded line and no fill. Always pair an icon with words, except for these five: microphone, stop, back, close and settings. Those still need an accessible name.
 
 ## Accessibility
 
@@ -185,7 +185,7 @@ Checked in December 2026 against the earlier app and the first version of this p
 | Nearly every click needed approval, so people would stop reading | Asks only when a mistake would cost something |
 | While waiting for approval, Opensky stopped listening | Say “Allow” or the other button |
 | “No” at a system prompt left people stuck | Every refusal has its own way back |
-| A 360 by 62 bar covered what people were working on | 240 by 42, wider only when you point at it |
+| A 360 by 62 bar covered what people were working on | 240 by 42, wider when you type. Pointing at the microphone keeps it in place |
 | On Windows, only in the tray. On a Mac, always in two places | People choose |
 | 18 text sizes and 26 corner sizes | 7 and 7, from the tokens |
 | White text on two blues that were too light to read | One darker `accent` for anything with words |
@@ -210,12 +210,14 @@ Checked in December 2026 against the earlier app and the first version of this p
 | Opensky waits 24 seconds, then cancels | Nobody should come back to find something was sent |
 | Practice happens on the real desktop | Dark mode and tidying screenshots are useful, and easy to undo |
 | Opensky never restarts by itself to update | It could be in the middle of something |
+| Updates are on for everyone, after one message that names GitHub | Most people never look for one, and a notification is easy to miss. Nobody should learn later that Opensky contacted someone |
+| A waiting update installs when Opensky quits | Nobody has to do anything, and nothing gets interrupted |
 
 ## What’s built
 
 | Part | In the app today | Still needed |
 | --- | --- | --- |
-| The new look, on every screen | Yes | Test on real Windows and Linux desktops. New pictures for the README |
+| The new look, on every screen | Yes | Test on real Windows and Linux desktops |
 | Built-in speech on Mac and Windows | Yes | Test on a real Windows PC. Linux |
 | Setup with voice first and practice | Yes | – |
 | Dragging Opensky into System Settings | Built | Test with a signed app. **+** in the list works too |

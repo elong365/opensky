@@ -8,6 +8,7 @@ const {
   Tray,
 } = require("electron");
 const path = require("node:path");
+const { everywhere } = require("./visibility");
 
 const mac = process.platform === "darwin";
 const win = process.platform === "win32";
@@ -15,7 +16,16 @@ const width = 250;
 
 // The entries that make sense right now, in the order people look for them:
 // what needs fixing, Stop, then everything else.
-function entries({ tr, busy, listening, fix, keys, updates, settings }) {
+function entries({
+  tr,
+  busy,
+  listening,
+  fix,
+  keys,
+  updates,
+  updateReady,
+  settings,
+}) {
   const list = [];
   if (fix) list.push({ ...fix, fix: true });
   if (busy) list.push({ id: "stop", label: tr("Stop") });
@@ -37,7 +47,11 @@ function entries({ tr, busy, listening, fix, keys, updates, settings }) {
       label: tr("Settings…"),
       hint: mac ? "⌘ ," : "",
     });
-  if (updates) list.push({ id: "updates", label: tr("Check for updates") });
+  if (updates)
+    list.push({
+      id: "updates",
+      label: tr(updateReady ? "Restart to update" : "Check for updates"),
+    });
   if (!list.at(-1).line) list.push({ line: true });
   list.push({ id: "quit", label: tr("Quit Opensky"), hint: mac ? "⌘ Q" : "" });
   return list;
@@ -52,6 +66,9 @@ class Presence {
       if (event.sender !== this.menu?.webContents) return;
       if (Number.isFinite(height)) this.place(Math.ceil(height));
     });
+    // Quitting closes every window. One that refuses would keep Opensky running
+    // where nobody can see it, and no update could be installed.
+    app.on("before-quit", () => (this.quitting = true));
     ipcMain.on("menu:choose", (event, id) => {
       if (event.sender !== this.menu?.webContents) return;
       this.menu.hide();
@@ -69,18 +86,43 @@ class Presence {
         : { label: item.label, click: () => this.pick(item.id) },
     );
   }
-  apply(where) {
-    const bar = !mac && !win ? true : where !== "dock";
+  async apply(where) {
+    this.choice = where;
+    let bar = !mac && !win ? true : where !== "dock";
     const dock = where !== "bar";
+    if (mac && dock) {
+      // A login start or an earlier menu-only choice can leave a panel app
+      // running as an accessory. Promote it without activating its windows.
+      try {
+        app.setActivationPolicy("regular");
+      } catch {}
+      try {
+        if (!app.dock.isVisible()) await app.dock.show();
+      } catch {}
+      if (this.quitting) return;
+      if (this.choice !== where) {
+        if (this.choice === "bar") app.dock.hide();
+        return;
+      }
+      // In particular, a source launch inherits Electron's icon. Use the
+      // same full resolution artwork Finder gets from the packaged bundle.
+      try {
+        const icon = nativeImage.createFromPath(
+          path.join(__dirname, "../assets/icon.png"),
+        );
+        if (!icon.isEmpty()) app.dock.setIcon(icon);
+      } catch {
+        // Leave Finder's bundled icon and a working menu if setting it failed.
+        bar = true;
+      }
+      if (!app.dock.isVisible()) bar = true;
+    }
     if (bar && !this.tray) this.createTray();
     if (!bar && this.tray) {
       this.tray.destroy();
       this.tray = null;
     }
-    if (mac) {
-      if (dock) app.dock.show()?.catch(() => {});
-      else app.dock.hide();
-    }
+    if (mac && !dock) app.dock.hide();
     if (win) {
       this.taskbar(dock);
       this.tasks();
@@ -135,9 +177,6 @@ class Presence {
       this.choose("quit");
     });
   }
-  quit() {
-    this.quitting = true;
-  }
   setToolTip(text) {
     this.tip = text;
     this.tray?.setToolTip(text);
@@ -166,21 +205,24 @@ class Presence {
     ]);
   }
   popup() {
+    if (this.menu?.isDestroyed()) this.menu = null;
     if (this.menu?.isVisible()) return this.menu.hide();
-    // A click on the icon also takes the focus away and hides the menu.
-    if (Date.now() - (this.hidden || 0) < 250) return;
-    if (!this.menu || this.menu.isDestroyed()) this.createMenu();
+    // A click on the icon can also hide this menu. A replacement still opens.
+    if (this.menu && Date.now() - (this.hidden || 0) < 250) return;
+    if (!this.menu) this.createMenu();
+    const menu = this.menu;
     const show = () => {
+      if (menu !== this.menu || menu.isDestroyed()) return;
       const state = this.state();
-      this.menu.webContents.send("menu:items", {
+      menu.webContents.send("menu:items", {
         platform: process.platform,
         state: state.text,
         kind: state.kind,
         items: entries(state),
       });
     };
-    if (this.menu.webContents.isLoading())
-      this.menu.webContents.once("did-finish-load", show);
+    if (menu.webContents.isLoading())
+      menu.webContents.once("did-finish-load", show);
     else show();
   }
   createMenu() {
@@ -203,17 +245,27 @@ class Presence {
       },
     }));
     menu.setAlwaysOnTop(true, "pop-up-menu");
-    menu.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    everywhere(menu);
     menu.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     menu.webContents.on("will-navigate", (event) => event.preventDefault());
     menu.on("blur", () => menu.hide());
     menu.on("hide", () => (this.hidden = Date.now()));
-    // If it can't load, the system's own menu still works.
-    menu.webContents.on("did-fail-load", () => {
-      menu.destroy();
-      this.tray?.popUpContextMenu(Menu.buildFromTemplate(this.template()));
+    menu.on("closed", () => {
+      if (this.menu === menu) this.menu = null;
     });
-    menu.loadFile(path.join(__dirname, "menu.html"));
+    // The window can survive its renderer. Retire it so the next click
+    // builds a fresh menu, even if the old load has yet to finish.
+    const discard = () => {
+      if (this.menu !== menu || menu.isDestroyed()) return false;
+      menu.destroy();
+      return true;
+    };
+    menu.webContents.once("render-process-gone", discard);
+    menu.loadFile(path.join(__dirname, "menu.html")).catch(() => {
+      // Only the current window can fall back to the system menu.
+      if (discard())
+        this.tray?.popUpContextMenu(Menu.buildFromTemplate(this.template()));
+    });
   }
   place(height) {
     if (!this.menu || !this.tray) return;

@@ -5,14 +5,22 @@ const assert = require("node:assert/strict");
 // in its own process, so the platform override stays here.
 Object.defineProperty(process, "platform", { value: "win32" });
 const sent = [];
+const geometry = {
+  GetSystemMetrics: (index) => [-2560, -720, 4480, 2160][index - 76],
+  ClipCursor: () => 1,
+};
 const user32 = {
   func: (signature) =>
-    signature.includes("SendInput")
-      ? (count, input) => {
-          sent.push(Buffer.from(input));
-          return count;
-        }
-      : () => 1,
+    /GetCursorPos|MonitorFromRect|GetMonitorInfoW|GetSystemMetrics|ClipCursor/.test(
+      signature,
+    )
+      ? (...args) => geometry[signature.match(/\w+(?=\()/)[0]](...args)
+      : signature.includes("SendInput")
+        ? (count, input) => {
+            sent.push(Buffer.from(input));
+            return geometry.sent ?? count;
+          }
+        : () => 1,
 };
 const koffi = require.resolve("koffi");
 require.cache[koffi] = {
@@ -26,6 +34,163 @@ const events = () =>
   sent
     .splice(0)
     .map((b) => ({ vk: b.readUInt16LE(8), flags: b.readUInt32LE(12) }));
+
+test("Windows input failure hands back control without assuming the app is elevated", (t) => {
+  const { trouble } = require("../app/trouble");
+  t.after(() => {
+    delete geometry.sent;
+    sent.length = 0;
+  });
+  for (const [count, act] of [
+    [0, () => driver.press("enter")],
+    [1, () => driver.click({ x: 1, y: 1 }, "left", 1)],
+  ]) {
+    geometry.sent = count;
+    assert.throws(act, (error) => {
+      const page = trouble(error.message, {
+        connection: "chatgpt",
+        platform: "win32",
+        tr: (text) => text,
+      });
+      assert.equal(page.title, "Windows blocked this step");
+      assert.match(page.text, /Check the result/);
+      assert.equal(page.left.act, "dismiss");
+      assert.equal(page.right.act, "carry");
+      return true;
+    });
+    assert.equal(sent.splice(0).length, 1);
+  }
+});
+
+test("a Windows click on a second display needs the borrowed pointer held on the target", (t) => {
+  const target = { x: -1280, y: -100 };
+  const clips = [];
+  let allowed = false;
+  t.mock.method(geometry, "ClipCursor", (area) => {
+    clips.push(area && [0, 4, 8, 12].map((i) => area.readInt32LE(i)));
+    return Number(allowed);
+  });
+  let actual = { x: 20, y: 40 };
+  geometry.GetCursorPos = (point) => {
+    point.writeInt32LE(actual.x);
+    point.writeInt32LE(actual.y, 4);
+    return 1;
+  };
+  const attempt = () => {
+    try {
+      driver.pin(target);
+      driver.click(target, "left", 1);
+    } finally {
+      driver.unpin();
+    }
+  };
+  assert.throws(attempt, /target changed/);
+  assert.equal(clips.length, 1);
+  allowed = true;
+  assert.throws(attempt, /target changed/);
+  assert.equal(sent.length, 0);
+  actual = target;
+  attempt();
+  assert.deepEqual(clips.slice(-2), [[-1280, -100, -1279, -99], null]);
+  assert.equal(sent.length, 1);
+  const event = sent.pop();
+  assert.equal(
+    Math.floor((event.readInt32LE(8) * 4480) / 65536) - 2560,
+    target.x,
+  );
+  assert.equal(
+    Math.floor((event.readInt32LE(12) * 2160) / 65536) - 720,
+    target.y,
+  );
+});
+
+test("the monitor and cursor use signed pixel coordinates and reject stale display bounds", () => {
+  const estimate = { x: -2561, y: 0, width: 2561, height: 1440 };
+  geometry.MonitorFromRect = (rect, fallback) => {
+    assert.equal(fallback, 0);
+    assert.deepEqual(
+      [0, 4, 8, 12].map((i) => rect.readInt32LE(i)),
+      [-2561, 0, 0, 1440],
+    );
+    return 42;
+  };
+  geometry.GetMonitorInfoW = (id, info) => {
+    assert.equal(id, 42);
+    assert.equal(info.readUInt32LE(), 40);
+    [-2560, 0, 0, 1440].forEach((v, i) => info.writeInt32LE(v, 4 + i * 4));
+    return 1;
+  };
+  geometry.GetCursorPos = (point) => {
+    point.writeInt32LE(-17, 0);
+    point.writeInt32LE(52, 4);
+    return 1;
+  };
+  assert.deepEqual(driver.cursorPixels(), { x: -17, y: 52 });
+  assert.deepEqual(driver.monitorPixels(estimate, 1.5), {
+    x: -2560,
+    y: 0,
+    width: 2560,
+    height: 1440,
+  });
+  geometry.GetMonitorInfoW = (_, info) => {
+    info.writeInt32LE(1920, 12);
+    info.writeInt32LE(1080, 16);
+    return 1;
+  };
+  assert.throws(() => driver.monitorPixels(estimate, 1.5), /Display changed/);
+  geometry.GetMonitorInfoW = () => 0;
+  assert.throws(() => driver.monitorPixels(estimate, 1.5), /Display changed/);
+  geometry.MonitorFromRect = () => null;
+  assert.throws(() => driver.monitorPixels(estimate, 1.5), /Display changed/);
+  geometry.GetCursorPos = () => 0;
+  assert.throws(() => driver.cursorPixels(), /pointer|target/i);
+});
+
+test("arrow key events carry their scan codes and Unicode keeps its characters", () => {
+  const take = () =>
+    sent.splice(0).map((event) => ({
+      key: event.readUInt16LE(8),
+      scan: event.readUInt16LE(10),
+      flags: event.readUInt32LE(12),
+    }));
+  for (const [arrow, key, scan] of [
+    ["up", 38, 0x48],
+    ["left", 37, 0x4b],
+    ["right", 39, 0x4d],
+    ["down", 40, 0x50],
+  ]) {
+    driver.press("shift+" + arrow);
+    assert.deepEqual(take(), [
+      { key: 16, scan: 0, flags: 0 },
+      { key, scan, flags: 1 },
+      { key, scan, flags: 3 },
+      { key: 16, scan: 0, flags: 2 },
+    ]);
+    // These four code points have the same values as the arrow virtual keys.
+    driver.type(String.fromCharCode(key));
+    assert.deepEqual(take(), [
+      { key: 0, scan: key, flags: 4 },
+      { key: 0, scan: key, flags: 6 },
+    ]);
+  }
+});
+
+test("a failed key release still lets every modifier up once", (t) => {
+  const keys = [];
+  t.mock.method(driver, "key", (code, down) => {
+    keys.push([code, down]);
+    if (!down && code !== 17) throw Error("Cannot release " + code);
+  });
+  assert.throws(() => driver.press("ctrl+shift+a"), /Cannot release 65/);
+  assert.deepEqual(keys, [
+    [17, true],
+    [16, true],
+    [65, true],
+    [65, false],
+    [16, false],
+    [17, false],
+  ]);
+});
 
 test("Windows marks navigation keys as extended so Shift survives Num Lock", () => {
   driver.press("shift+home");

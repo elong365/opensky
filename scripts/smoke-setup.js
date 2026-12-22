@@ -2,6 +2,7 @@
 // check and every permission are simulated. No page or settings app opens.
 const assert = require("node:assert/strict");
 const { BrowserWindow, app, ipcMain, shell } = require("electron");
+const { setTimeout: wait } = require("node:timers/promises");
 
 module.exports = async function checkSetup({
   bar,
@@ -52,11 +53,28 @@ module.exports = async function checkSetup({
   assert.equal(await run("step"), "welcome");
 
   // Voice. A “no” keeps typing available and never traps anyone.
-  await next();
   if (process.platform === "linux") {
-    await title("Voice needs one more step");
-    await next();
+    const originalFetch = global.fetch;
+    const health = [];
+    try {
+      global.fetch = async (url) => {
+        health.push(url);
+        return Response.json({ status: "loading" });
+      };
+      await next();
+      await title("Voice needs one more step");
+      await sees(
+        '!$("next").disabled && $("next").textContent === "Type for now"',
+      );
+      assert.deepEqual(health, [
+        require("../app/local-services").endpoint("whisper") + "/health",
+      ]);
+      await next();
+    } finally {
+      global.fetch = originalFetch;
+    }
   } else {
+    await next();
     await title("Let Opensky hear you");
     if (mac) {
       access.refuse = true;
@@ -80,6 +98,22 @@ module.exports = async function checkSetup({
     await run('view.querySelector(".foot .rnd").click()');
     await title("Choose your AI");
   }
+  // Simulate progress without ever starting a real model download. Cancel
+  // uses the real setup bridge and reads the idle state from the main process.
+  await run('go("local")');
+  await sees('!$("next").disabled');
+  const cancel = 'view.querySelector(".foot .link")';
+  assert(await run(cancel + ".hidden"));
+  await run(
+    'sky.invoke("onDevice", "check").then(s => download({...s, state:"checking"}))',
+  );
+  await sees(`!${cancel}.hidden && !${cancel}.disabled`);
+  await run(cancel + ".click()");
+  await sees(`${cancel}.hidden && !$("next").disabled`);
+  assert.equal(await run("prefs.configured"), false);
+  await run('view.querySelector(".foot .rnd").click()');
+  await title("Choose your AI");
+
   // A key names its service, and is checked only with that one.
   await run('go("key")');
   const type = (value) =>
@@ -140,16 +174,32 @@ module.exports = async function checkSetup({
   await sees('step === "shortcut"');
   // Tell a page that failed to load from one that loaded but never showed.
   let failed = "";
-  app.once("browser-window-created", (_, win) =>
-    win.webContents.once("did-fail-load", (event, code, text) => {
+  let reached = "nothing was opened";
+  app.once("browser-window-created", (_, { webContents }) => {
+    reached = "a window was opened";
+    webContents.once("did-start-loading", () => (reached = "it began loading"));
+    webContents.once("dom-ready", () => (reached = "its page was read"));
+    webContents.once("render-process-gone", (event, { reason }) => {
+      failed = "Its process ended: " + reason;
+    });
+    webContents.once("did-fail-load", (event, code, text) => {
       failed = code + " " + text;
-    }),
-  );
+    });
+  });
   await run('go("practice")');
-  await until(() => {
+  // Hosted Macs can take many seconds to start another window. Only the start
+  // gets this long, and a panel that never arrives still fails.
+  const opened = Date.now();
+  while (!find("coach") || find("coach").webContents.isLoading()) {
     assert.equal(failed, "", "The practice panel failed to load");
-    return find("coach") && !find("coach").webContents.isLoading();
-  }, "the practice panel to load");
+    assert(
+      Date.now() - opened < 30000,
+      `The practice panel never loaded. Last seen: ${reached}`,
+    );
+    await wait(25);
+  }
+  if (Date.now() - opened > 2000)
+    console.log("Practice panel took", Date.now() - opened, "ms to load");
   const coach = find("coach");
   await until(() => coach.isVisible(), "the practice panel to show");
   const guide = (code) => coach.webContents.executeJavaScript(code, true);
@@ -158,15 +208,58 @@ module.exports = async function checkSetup({
     "the first practice request",
   );
   assert(bar.isVisible(), "Practice uses the real bar");
+  const ask = (code) => bar.webContents.executeJavaScript(code, true);
+  const tab = (element, back = false) =>
+    `${element}.focus(); ${element}.dispatchEvent(new KeyboardEvent("keydown", {key:"Tab", shiftKey:${back}, bubbles:true, cancelable:true}))`;
+  await until(
+    () =>
+      ask(
+        'input.getAttribute("aria-description")?.includes("Shift+Tab for Skip")',
+      ),
+    "practice instructions to reach the command input",
+  );
+  // Follow Tab across window boundaries. No desktop keystrokes are sent.
+  await ask(tab('$("gear")'));
+  await until(
+    () => guide('document.activeElement === $("title")'),
+    "the practice heading to receive focus",
+  );
+  await guide(tab('$("row").firstElementChild', true));
+  await until(
+    () => ask('document.hasFocus() && document.activeElement === $("gear")'),
+    "focus to return to Settings",
+  );
+  await ask(tab("input", true));
+  await until(
+    () => guide('document.activeElement?.innerText === "Skip"'),
+    "Skip to receive focus",
+  );
+  await guide("document.activeElement.click()");
+  await until(
+    () => guide('document.body.innerText.includes("make text bigger")'),
+    "Skip to advance without a request",
+  );
+  await guide(tab('$("row").lastElementChild'));
+  await until(
+    () => ask("document.hasFocus() && document.activeElement === input"),
+    "focus to return to the bar",
+  );
   // A finished request moves the practice on. Nothing is sent to an AI here.
   await bar.webContents.executeJavaScript('sky.send("command","label Ready")');
   await until(
-    () => guide('document.body.innerText.includes("Done")'),
+    () =>
+      guide(
+        '$("title").textContent === "There it is" && $("row").lastElementChild.innerText === "Continue"',
+      ),
     "the practice to notice a finished request",
   );
   await run('go("ready")');
   await title("Opensky is ready");
   await until(() => !find("coach"), "the practice panel to close");
+  await until(
+    () => ask('!input.hasAttribute("aria-description")'),
+    "practice hints to clear",
+  );
   // Closing setup here must not start it again next time.
   assert.equal(
     (await run('sky.invoke("settings")')).onboarded,

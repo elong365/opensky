@@ -30,7 +30,6 @@ const languageName = (id) => {
 const askNames = {
   matters: "Moving, sending, buying, deleting",
   all: "Every click and keystroke",
-  clicks: "Clicks and typing",
   never: "Never asks",
 };
 function accessRows() {
@@ -109,17 +108,83 @@ function aiStatus() {
     ? tr("Key from {variable}", { variable: saved.env })
     : tr("Key saved on {computer}", { computer: here() });
 }
-const connect = (connection, model) =>
-  sky.invoke("connect", { connection, model }).then(applyPrefs);
+// Where the sound goes. Only ChatGPT works both ways without a live
+// conversation, so only there it's a choice.
+function hearing() {
+  const computer = { computer: here() };
+  if (prefs.provider !== "chatgpt")
+    return tip(
+      prefs.hears === "ai"
+        ? tr("{service} hears you directly while you talk.", {
+            service: tr(serviceName(prefs.provider)),
+          })
+        : tr(
+            "Speech is turned into text on {computer}. The sound is never saved or sent.",
+            computer,
+          ),
+    );
+  return (
+    prefs.voice &&
+    toggles(
+      tr("Turn speech into text on {computer}", computer),
+      tr(
+        prefs.hears === "here"
+          ? "The sound is never saved or sent"
+          : "Off. ChatGPT hears you directly.",
+      ),
+      prefs.hears === "here",
+      attempt((on) => set("localVoice", on)),
+    )
+  );
+}
+const connect = async (connection, model) => {
+  const saved = await sky.invoke("connect", { connection, model });
+  if (saved) applyPrefs(saved);
+  return saved;
+};
 
+// Identify the destination even when a model or permission changes the rows.
+const section = (name, title, detail, props) =>
+  opens(title, detail, () => go(name), { ...props, "data-page": name });
+
+let checkResults = [],
+  checking = false,
+  checkError = false,
+  navigation = 0;
+function checkButton(label) {
+  const button = btn("sec", tr(checking ? "Testing…" : label), async () => {
+    if (checking) return;
+    const visit = navigation;
+    let shown = false;
+    checkError = false;
+    checking = button.disabled = true;
+    button.textContent = tr("Testing…");
+    try {
+      const result = await sky.invoke("testAccess");
+      if (visit !== navigation) return;
+      checkResults = result;
+      checking = false;
+      go("checks");
+      shown = true;
+    } catch {
+      if (visit === navigation) checkError = true;
+    } finally {
+      checking = false;
+      if (!shown && ["access", "checks"].includes(page)) applyPrefs(prefs);
+    }
+  });
+  button.disabled = checking;
+  return button;
+}
 const pages = {
   main() {
     const off = accessRows().some((r) => r.off);
     const places =
       prefs.platform === "darwin" ? ["Menu bar", "Dock"] : ["Tray", "Taskbar"];
     return [
-      opens(tr("Your AI"), aiLine(), () => go("ai")),
-      opens(
+      section("ai", tr("Your AI"), aiLine()),
+      section(
+        "voice",
         tr("Voice"),
         !prefs.voice
           ? tr("Off")
@@ -128,19 +193,18 @@ const pages = {
                 service: tr(serviceName(prefs.provider)),
               })
             : tr("Turned into text on {computer}", { computer: here() }),
-        () => go("voice"),
       ),
-      opens(tr("Ask before"), tr(askNames[prefs.reviewMode]), () => go("ask")),
-      opens(
+      section("ask", tr("Ask before"), tr(askNames[prefs.reviewMode])),
+      section(
+        "access",
         tr("Access"),
         tr(off ? "Something is off" : "Everything is on"),
-        () => go("access"),
         { warn: off },
       ),
-      opens(
+      section(
+        "shortcut",
         tr("Shortcut"),
         prefs.shortcutKeys.join(" ") || tr("Not set"),
-        () => go("shortcut"),
         { warn: !prefs.shortcutKeys.length && !prefs.shortcutFixed },
       ),
       prefs.platform !== "linux" &&
@@ -165,7 +229,7 @@ const pages = {
           prefs.startAtLogin,
           attempt((on) => sky.invoke("startAtLogin", on).then(applyPrefs)),
         ),
-      opens(tr("More"), "", () => go("more"), {
+      section("more", tr("More"), "", {
         value: tr("Version {version}", { version: prefs.version }),
       }),
     ];
@@ -189,10 +253,10 @@ const pages = {
     const live = isLive(prefs.provider);
     const name = tr(serviceName(prefs.provider));
     return [
-      opens(
+      section(
+        "switch",
         name,
         prefs.configured ? aiStatus() : tr("Not set up yet"),
-        () => go("switch"),
         { value: tr("Switch") },
       ),
       list.length > 0 && h(".lab", null, tr("Model")),
@@ -214,7 +278,7 @@ const pages = {
       (chat ||
         browsable.includes(prefs.provider) ||
         ["custom", "ollama"].includes(prefs.provider)) &&
-        opens(tr("More models"), "", () => go("models")),
+        section("models", tr("More models"), ""),
       chat &&
         row(
           tr("Speed"),
@@ -269,11 +333,14 @@ const pages = {
                   })),
                   prefs.model,
                   attempt(async (id) => {
-                    await connect(prefs.provider, id);
-                    go("ai");
+                    if (await connect(prefs.provider, id)) go("ai");
                   }),
                 )
-              : tip(tr("Nothing found. Only models that can see are listed.")),
+              : tip(
+                  prefs.provider === "custom"
+                    ? tr("Nothing found. Try another name.")
+                    : tr("Nothing found. Only models that can see are listed."),
+                ),
           );
         };
         find.oninput();
@@ -284,6 +351,26 @@ const pages = {
   },
   switch() {
     const setup = (step) => () => sky.invoke("openSetup", step).catch(fail);
+    const variable = prefs.credentials.openrouter?.env;
+    const router =
+      variable &&
+      !["openrouter", "routerlive"].includes(prefs.provider) &&
+      opens(
+        "OpenRouter",
+        tr("Key from {variable}", { variable }),
+        quietly(async () => {
+          router.disabled = true;
+          try {
+            if (
+              (await connect("openrouter", prefs.models.openrouter)) &&
+              page === "switch"
+            )
+              go("ai");
+          } finally {
+            router.disabled = false;
+          }
+        }),
+      );
     return [
       opens("ChatGPT", tr("Uses the plan you already have"), setup("chatgpt")),
       opens(
@@ -291,6 +378,7 @@ const pages = {
         tr("Private and free. One 1.9 GB download."),
         setup("local"),
       ),
+      router,
       opens(
         tr("API key"),
         tr("OpenAI, Google, OpenRouter, Vercel and more"),
@@ -312,7 +400,7 @@ const pages = {
         prefs.voice,
         attempt((on) => set("voice", on)),
       ),
-      opens(tr("Language"), languageName(prefs.language), () => go("language")),
+      section("language", tr("Language"), languageName(prefs.language)),
       prefs.voice &&
         toggles(
           tr("Start listening when Opensky opens"),
@@ -324,16 +412,7 @@ const pages = {
           prefs.autoListen,
           attempt((on) => set("autoListen", on)),
         ),
-      tip(
-        prefs.hears === "ai"
-          ? tr("{service} hears you directly while you talk.", {
-              service: tr(serviceName(prefs.provider)),
-            })
-          : tr(
-              "Speech is turned into text on {computer}. The sound is never saved or sent.",
-              { computer: here() },
-            ),
-      ),
+      hearing(),
     ];
   },
   language() {
@@ -423,23 +502,31 @@ const pages = {
     ];
   },
   access() {
-    const note = tip(tr("The test stays on {computer}.", { computer: here() }));
-    const test = btn("sec", tr("Test everything"), async () => {
-      test.disabled = true;
-      test.textContent = tr("Testing…");
-      try {
-        prefs.permissions = await sky.invoke("testAccess");
-        note.textContent = tr("Tested just now. Everything works.");
-        note.className = "tip ok";
-      } catch (error) {
-        note.textContent = tr(reason(error));
-        note.className = "tip warn";
-      } finally {
-        test.disabled = false;
-        test.textContent = tr("Test everything");
-      }
-    });
-    return [...accessRows().map((r) => r.node), note, two(test)];
+    return [
+      ...accessRows().map((r) => r.node),
+      tip(tr("The test stays on {computer}.", { computer: here() })),
+      checkError && tip(tr("Stop the current task and check again.")),
+      two(checkButton("Check my computer")),
+    ];
+  },
+  checks() {
+    return [
+      ...checkResults.map(({ name, detail, ok, skipped }) =>
+        row(
+          tr(name),
+          tr(detail),
+          tr(skipped ? "Skipped" : ok ? "Ready" : "Check"),
+          skipped ? "" : ok ? "ok" : "no",
+        ),
+      ),
+      tip(
+        tr("No typing, clicks or recording. Results stay on {computer}.", {
+          computer: here(),
+        }),
+      ),
+      checkError && tip(tr("Stop the current task and check again.")),
+      two(checkButton("Check again")),
+    ];
   },
   shortcut() {
     if (prefs.shortcutFixed)
@@ -452,34 +539,66 @@ const pages = {
       ];
     return [
       caps(prefs.shortcutKeys),
-      tip(tr("Opens and hides Opensky from any app.")),
+      prefs.shortcutKeys.length
+        ? tip(tr("Opens and hides Opensky from any app."))
+        : tip(tr("Not set"), "warn"),
       two(btn("sec", tr("Change"), () => recordShortcut())),
     ];
   },
   more() {
     return [
-      opens(
+      section(
+        "commands",
         tr("What you can say"),
         tr("Quick commands that skip your AI"),
-        () => go("commands"),
       ),
-      opens(tr("Instructions"), tr("How Opensky should work with you"), () =>
-        go("instructions"),
+      section(
+        "instructions",
+        tr("Instructions"),
+        tr("How Opensky should work with you"),
       ),
-      row(
-        tr("Pause when I move the mouse"),
-        "",
-        segments(
-          tr("Pause when I move the mouse"),
-          [
-            ["sensitive", tr("Easily")],
-            ["standard", tr("Normal")],
-            ["controller", tr("Less")],
-          ],
-          prefs.pointerMode,
-          attempt((mode) => set("pointerMode", mode)),
+      prefs.screens?.length > 0 &&
+        h(".lab", null, tr("Screen to share until you quit")),
+      prefs.screens?.length > 0 &&
+        choices(
+          tr("Screen to share until you quit"),
+          prefs.screens.map(({ id, main, label, width, height }, i) => ({
+            value: id,
+            title: main
+              ? tr("Main screen")
+              : tr("Screen {number}", { number: i + 1 }),
+            detail: [label, width + " × " + height].filter(Boolean).join(" · "),
+          })),
+          prefs.screens.find((s) => s.selected)?.id,
+          attempt((id) => set("workScreen", id)),
         ),
-      ),
+      // Linux shares the pointer, so movement there can pause a task.
+      prefs.platform === "linux" &&
+        row(
+          tr("Pause when I move the mouse"),
+          "",
+          segments(
+            tr("Pause when I move the mouse"),
+            [
+              ["sensitive", tr("Easily")],
+              ["standard", tr("Normal")],
+              ["controller", tr("Less")],
+            ],
+            prefs.pointerMode,
+            attempt((mode) => set("pointerMode", mode)),
+          ),
+        ),
+      (prefs.windowSupported || prefs.oneWindow) &&
+        toggles(
+          tr("One window only"),
+          prefs.oneWindow
+            ? tr(
+                "Focus the window, open the bar with your shortcut and type “use this window”.",
+              )
+            : tr("Keep other windows out of view."),
+          prefs.oneWindow,
+          attempt((on) => set("oneWindow", on)),
+        ),
       toggles(
         tr("Slower mouse"),
         tr("So you can follow along"),
@@ -494,7 +613,7 @@ const pages = {
           prefs.shareControls,
           attempt((on) => set("shareControls", on)),
         ),
-      opens(tr("Updates"), "", () => go("updates")),
+      section("updates", tr("Updates"), ""),
       opens(tr("Set up again"), "", () =>
         sky.invoke("openSetup", "welcome").catch(fail),
       ),
@@ -557,7 +676,7 @@ const pages = {
       row("Opensky " + prefs.version, prefs.updateProgress, ""),
       prefs.packaged &&
         toggles(
-          tr("Check every day"),
+          tr(prefs.updatesItself ? "Update automatically" : "Check every day"),
           "",
           prefs.automaticUpdates,
           attempt((on) => set("automaticUpdates", on)),
@@ -580,6 +699,7 @@ const titles = {
   language: ["Language", "voice"],
   ask: ["Ask before", "main"],
   access: ["Access", "main"],
+  checks: ["Computer check", "access"],
   shortcut: ["Shortcut", "main"],
   more: ["More", "main"],
   commands: ["What you can say", "more"],
@@ -587,11 +707,13 @@ const titles = {
   updates: ["Updates", "more"],
 };
 
-let recording = false;
-function stopRecording() {
+let recording;
+function stopRecording(action = "cancel") {
   if (!recording) return;
-  recording = false;
+  recording = null;
   window.removeEventListener("keydown", onShortcutKey, true);
+  // Leaving the page resumes the old shortcut. A change registers its own.
+  if (action === "cancel") sky.invoke("shortcut", "cancel").catch(fail);
 }
 // Electron's names for the keys. The physical key counts, so the shortcut
 // stays the same on every keyboard layout.
@@ -609,10 +731,17 @@ function keyOf({ code }) {
     Tab: "Tab",
   }[code];
 }
+function shortcutHint(retry = false) {
+  if (prefs.platform !== "darwin")
+    return tr("Use Ctrl or Alt with another key.");
+  return retry
+    ? tr("Hold Control, Option or Command and press another key with it.")
+    : tr("Use Control, Option or Command with another key.");
+}
 async function onShortcutKey(event) {
   event.preventDefault();
   event.stopPropagation();
-  if (event.code === "Escape") return cancelRecording();
+  if (event.code === "Escape") return go("shortcut");
   const key = keyOf(event);
   if (!key || event.repeat) return;
   const held = [
@@ -621,10 +750,10 @@ async function onShortcutKey(event) {
     event.altKey && "Alt",
     event.shiftKey && "Shift",
   ].filter(Boolean);
-  stopRecording();
+  stopRecording("change");
   const result = await sky
     .invoke("shortcut", "change", [...held, key].join("+"))
-    .catch(() => ({ error: "unsuitable" }));
+    .catch(() => ({ error: "unsaved" }));
   if (!result?.error) return go("shortcut");
   const owner =
     result.owner === "input"
@@ -632,50 +761,50 @@ async function onShortcutKey(event) {
       : result.owner === "system" || !result.owner
         ? ""
         : result.owner;
+  let warning;
+  if (result.error === "unsuitable") warning = shortcutHint(true);
+  else if (result.error === "unsaved") warning = tr("That didn’t work");
+  else
+    warning = owner
+      ? tr("{app} already uses this one. Pick another.", { app: owner })
+      : tr("Another app already uses this one. Pick another.");
   draw1(
     "Shortcut",
     "shortcut",
-    result.keys?.length ? caps(result.keys) : caps([]),
-    tip(
-      result.error === "unsuitable"
-        ? tr("Hold Control, Option or Command and press another key with it.")
-        : owner
-          ? tr("{app} already uses this one. Pick another.", { app: owner })
-          : tr("Another app already uses this one. Pick another."),
-      "warn",
-    ),
+    caps(result.keys || []),
+    tip(warning, "warn"),
     two(
       btn(
         "sec",
-        tr("Keep {keys}", { keys: prefs.shortcutKeys.join(" ") }),
+        prefs.shortcutKeys.length
+          ? tr("Keep {keys}", { keys: prefs.shortcutKeys.join(" ") })
+          : tr("Cancel"),
         () => go("shortcut"),
       ),
       btn("pri", tr("Try again"), () => recordShortcut()),
     ),
   );
 }
-function cancelRecording() {
-  stopRecording();
-  sky.invoke("shortcut", "cancel");
-  go("shortcut");
-}
 async function recordShortcut() {
-  await sky.invoke("shortcut", "record");
-  recording = true;
+  if (recording) return;
+  const request = (recording = sky.invoke("shortcut", "record"));
+  try {
+    await request;
+  } catch (error) {
+    if (recording !== request) return;
+    recording = null;
+    return fail(error);
+  }
+  // Back or Close may already have cancelled this particular recording.
+  if (recording !== request) return;
   const box = caps([], "rec");
   box.append(tr("Press the keys you want"));
   draw1(
     "Shortcut",
     "shortcut",
     box,
-    tip(
-      tr(
-        prefs.platform === "darwin"
-          ? "Use Control, Option or Command with another key."
-          : "Use Ctrl or Alt with another key.",
-      ),
-    ),
-    two(btn("sec", tr("Cancel"), cancelRecording)),
+    tip(shortcutHint()),
+    two(btn("sec", tr("Cancel"), () => go("shortcut"))),
   );
   window.addEventListener("keydown", onShortcutKey, true);
 }
@@ -697,30 +826,54 @@ function draw1(title, back, ...nodes) {
               { role: "heading", "aria-level": "1", tabindex: "-1" },
               tr(title),
             ),
+            round("", tr("Close"), "close", closeSettings),
           ),
         ]),
     ...nodes.flat().filter(Boolean),
   );
 }
+const positions = new Map();
 function go(next) {
+  navigation++;
+  checkError = false;
   stopRecording();
-  page = next;
+  const settings = $("settings");
+  const from = page;
   const [title, back] = titles[next] || [];
+  if (back === from) positions.set(from, settings.scrollTop);
+  page = next;
   draw1(title, back, pages[next]());
-  $("settings").scrollTop = 0;
+  // Fit the page with or without the command bar before scrollTop is clamped.
   refresh();
+  const opener = settings.querySelector(`[data-page="${from}"]`);
+  if (opener) {
+    opener.focus({ preventScroll: true });
+    // scrollIntoView can move the whole document while the native window
+    // is growing. Only scroll Settings, keeping the row in the visible area.
+    const view = settings.getBoundingClientRect();
+    const row = opener.getBoundingClientRect();
+    const first = Math.ceil(settings.scrollTop + row.bottom - view.bottom);
+    const last = Math.floor(settings.scrollTop + row.top - view.top);
+    const saved = positions.get(next) ?? 0;
+    settings.scrollTop = Math.min(last, Math.max(first, saved));
+    return;
+  }
+  settings.scrollTop = 0;
   // Start at the search field or the title, so Tab reaches the controls next.
   if (next !== "main")
-    $("settings").querySelector("input.find, [role=heading]").focus();
+    settings.querySelector("input.find, [role=heading]").focus();
 }
 function openSettings(next = "main") {
   if (prefs?.wayland) return;
   closeSheet();
+  positions.clear();
+  page = "";
   $("settings").hidden = false;
   go(Object.hasOwn(pages, next) ? next : "main");
 }
 function closeSettings() {
-  if (recording) sky.invoke("shortcut", "cancel");
+  navigation++;
+  checkResults = [];
   stopRecording();
   $("settings").hidden = true;
   $("settings").replaceChildren();
@@ -757,6 +910,26 @@ function applyPrefs(next) {
 
 $("gear").onclick = () =>
   $("settings").hidden ? openSettings() : closeSettings();
+// Clicking anywhere else closes Settings, in the bar or in another app. Not
+// while that would lose something: text that isn't saved, keys being recorded
+// or a permission people are turning on in the system's own settings.
+function leaveSettings() {
+  if (
+    $("settings").hidden ||
+    recording ||
+    (checking && ["access", "checks"].includes(page))
+  )
+    return;
+  const area = $("settings").querySelector("textarea");
+  if (area && area.value !== prefs.preferences) return;
+  if (page === "access" && accessRows().some((r) => r.off)) return;
+  closeSettings();
+}
+window.addEventListener("blur", leaveSettings);
+panel.addEventListener("pointerdown", ({ target }) => {
+  if (!$("settings").contains(target) && !$("gear").contains(target))
+    leaveSettings();
+});
 sky
   .invoke("settings")
   .then(async (saved) => {
@@ -765,8 +938,16 @@ sky
     applyPrefs(saved);
     // A login launch stays quiet: no microphone, screen or ChatGPT process
     // until the bar is opened and the person asks.
-    if (saved.wayland || saved.startedAtLogin || !saved.onboarded) return;
-    if (saved.autoListen && saved.voice) await beginVoice(true);
-    else if (saved.provider === "chatgpt") sky.send("warm");
+    if (
+      !saved.wayland &&
+      !saved.startedAtLogin &&
+      saved.onboarded &&
+      !saved.autoListen &&
+      saved.provider === "chatgpt"
+    )
+      sky.send("warm");
+    settled = true;
+    offer();
+    await listenOnOpen();
   })
   .catch(fail);

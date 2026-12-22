@@ -1,4 +1,4 @@
-const { quickCommand } = require("./languages");
+const { quickCommand, withoutTrailingPunctuation } = require("./languages");
 const { shortcut } = require("./shortcuts");
 const { windowsApps } = require("./windows-apps");
 const folders = ["desktop", "downloads", "documents", "pictures", "videos"];
@@ -13,13 +13,15 @@ const programs = {
   music: ["Music", "spotify:"],
   camera: ["Photo Booth", "microsoft.windows.camera:"],
   spotify: ["Spotify", "spotify:"],
-  chrome: ["Google Chrome", "chrome.exe"],
+  chrome: ["Google Chrome"],
   slack: ["Slack", "slack:"],
   textedit: ["TextEdit", "notepad.exe"],
   notepad: ["TextEdit", "notepad.exe"],
 };
 const appNames = [...Object.keys(programs), ...folders];
-if (process.platform === "win32") appNames.push(...windowsApps);
+if (process.platform === "win32")
+  for (const name of windowsApps)
+    if (!appNames.includes(name)) appNames.push(name);
 // Names models often use for the same programs.
 const aliases = {
   safari: "browser",
@@ -48,6 +50,12 @@ function appName(text) {
     .replace(/\.app$/, "");
   return Object.hasOwn(aliases, name) ? aliases[name] : name;
 }
+// Keep the initial instructions and first-call correction in sync.
+const openHint =
+  "Use open only for listed app and folder names. It cannot search. For an unlisted app, use a clearly identified icon on the current screen or explain the limitation. Never substitute a different app.";
+const shortcutHint =
+  "Use press for one key or chord such as down, enter, primary+l or primary+c. Modifiers (primary for Cmd or Ctrl, ctrl, alt, shift, meta) cannot be pressed alone.";
+
 // Every desktop driver accepts these chords.
 const chordPattern =
   "(?:(?:primary|ctrl|alt|shift|meta)\\s*\\+\\s*){0,4}(?:[a-z0-9,./=[\\]-]|space|enter|tab|escape|backspace|delete|home|end|left|right|up|down|pageup|pagedown)";
@@ -130,13 +138,27 @@ function withoutCommandPrefix(input) {
     .replace(/^please,?\s+/i, "");
 }
 function spoken(input) {
-  const text = input
-    .trim()
-    .toLowerCase()
-    .replace(/[.!?]+$/, "")
+  const text = withoutTrailingPunctuation(input.trim().toLowerCase())
     .trim()
     .replace(/\s+/g, " ");
   return withoutCommandPrefix(text).replace(/,? please$/, "");
+}
+function cleanTranscript(input, language) {
+  const line = input.trim();
+  // A literal period can be the key in an otherwise complete shortcut.
+  if (/[+\s]\.$/.test(line)) {
+    const step = local(line, language);
+    if (step?.action === "press" && step.text.endsWith(".")) return line;
+  }
+  const cleaned = line.replace(/[.!?。]+$/u, "").trimEnd();
+  // Dropping the entire input in "run workflow note with ..." would
+  // turn the argument marker into part of a different name, "note-with".
+  if (
+    /\swith$/i.test(cleaned) &&
+    /^run\s+workflow\s+/i.test(withoutCommandPrefix(cleaned))
+  )
+    return line;
+  return cleaned;
 }
 const chineseCommands = (language = "auto") =>
   ["auto", "zh", "zh-Hans", "zh-Hant"].includes(language);
@@ -184,13 +206,38 @@ function local(input, language, platform = process.platform) {
   for (const candidate of [input.trim(), withoutCommandPrefix(spaced), text]) {
     const chord = key.exec(candidate);
     if (!chord) continue;
-    const press = normalizeShortcut(chord[1]);
+    // Speech often omits the plus signs. Only split leading modifiers,
+    // leaving names like "page down" and the model's grammar intact.
+    let press = normalizeShortcut(chord[1]);
+    if (!press.includes("+") && press.includes(" ")) {
+      const words = press.split(" ");
+      const modifiers = [];
+      while (modifiers.length < 4 && words.length > 1) {
+        const key = normalizeShortcut(words[0]);
+        if (!/^(primary|ctrl|alt|shift|meta)$/.test(key)) break;
+        modifiers.push(key);
+        words.shift();
+      }
+      press = [...modifiers, normalizeShortcut(words.join(" "))].join("+");
+    }
     if (chordOnly.test(press)) return { action: "press", text: press };
   }
   if (text === "click") return { action: "click" };
   const record = /^record (\d+)(?: seconds?)?$/.exec(text);
   if (record) return { action: "record", seconds: +record[1] };
   return quickCommand(input, language);
+}
+
+// Exact navigation commands can run locally after a short pause.
+function navigation(step) {
+  return (
+    step?.action === "scroll" ||
+    step?.action === "open" ||
+    (step?.action === "press" &&
+      /^(?:primary\+[0-9tfl=-]|ctrl\+(?:shift\+)?tab|pageup|pagedown|left|right|up|down)$/.test(
+        step.text,
+      ))
+  );
 }
 
 // Resolve a short follow-up only after a successful local scroll. Never infer
@@ -202,9 +249,14 @@ class LocalCommands {
   reset() {
     this.previous = null;
   }
-  match(input, language = "auto") {
-    const previous = this.previous;
+  match(input, language) {
+    const step = this.peek(input, language);
     this.reset();
+    return step;
+  }
+  // The same answer, without using up the follow-up.
+  peek(input, language = "auto") {
+    const { previous } = this;
     if (
       previous &&
       this.now() - previous.at < 15000 &&
@@ -246,7 +298,7 @@ const maxSteps = 8;
 const tool = {
   type: "function",
   name: "desktop",
-  description: `Perform 1–${maxSteps} ordered actions per call, including waits. All positions and dimensions use 0 to 1000 on each axis. Inspect the new screen before the next batch.`,
+  description: `Perform 1–${maxSteps} ordered actions per call, including waits. All positions and dimensions use 0 to 1000 on each axis. For copy_region give x, y, w and h of the requested image. To copy text, use the app's Copy command. Inspect the new screen before the next batch.`,
   parameters: {
     type: "object",
     required: ["steps"],
@@ -272,7 +324,10 @@ const tool = {
             },
             dy: {
               type: "integer",
-              description: "Scroll amount. Positive down.",
+              minimum: -3000,
+              maximum: 3000,
+              description:
+                "Scroll by an integer from -3000 to 3000. Positive scrolls down.",
             },
             seconds: {
               type: "number",
@@ -290,11 +345,83 @@ const tool = {
     },
   },
 };
+// Only these validation errors may request a new plan before dispatch.
+// A view boundary or driver failure must never request another click.
+class InvalidPosition extends Error {}
+class InvalidStepCount extends Error {}
+class UnsupportedCommand extends Error {
+  constructor(message, hint) {
+    super(message);
+    this.hint = hint;
+  }
+}
+
+// Only a client with the person's permission and a one-use observation can
+// resolve a reference. Raw references must never reach the input executor.
+const supportsReferences = (client) =>
+  client?.controlRefs === true &&
+  typeof client.observe === "function" &&
+  typeof client.bind === "function";
+const usesReference = (s) =>
+  s?.action === "click_control" || (s != null && Object.hasOwn(s, "ref"));
+function referenceStep(steps) {
+  // A misplaced reference isn't an ordinary batch-size mistake. It must
+  // never trigger the provider's automatic correction of malformed lists.
+  if (usesReference(steps)) throw Error("Unsupported action");
+  if (!Array.isArray(steps) || !steps.some(usesReference)) return null;
+  const [step] = steps;
+  if (
+    steps.length !== 1 ||
+    step?.action !== "click_control" ||
+    typeof step.ref !== "string" ||
+    !/^c[0-9a-f]{12}-[1-9][0-9]?$/.test(step.ref) ||
+    !effects.includes(step.effect) ||
+    Object.keys(step).some((k) => !["action", "ref", "effect"].includes(k))
+  )
+    throw Error("Unsupported action");
+  return step;
+}
+function modelSteps(steps, client, binding) {
+  if (!referenceStep(steps)) return validateModel(steps);
+  if (!supportsReferences(client) || typeof binding !== "function")
+    throw Error("Unsupported action");
+  return steps;
+}
+function modelTool(client, zoomInstructions = "") {
+  const refs = supportsReferences(client);
+  if (!refs && !zoomInstructions) return tool;
+  const { steps } = tool.parameters.properties;
+  const { action } = steps.items.properties;
+  const properties = {
+    ...steps.items.properties,
+    action: { ...action, enum: [...action.enum] },
+  };
+  if (zoomInstructions) properties.action.enum.push("zoom");
+  if (refs) {
+    properties.action.enum.push("click_control");
+    properties.ref = {
+      type: "string",
+      description:
+        "Only for click_control. Copy the exact ref from the latest full view. Use that step alone with effect and no coordinates.",
+    };
+  }
+  return {
+    ...tool,
+    description: tool.description + zoomInstructions,
+    parameters: {
+      ...tool.parameters,
+      properties: {
+        steps: { ...steps, items: { ...steps.items, properties } },
+      },
+    },
+  };
+}
 function validate(steps) {
   if (!Array.isArray(steps) || !steps.length || steps.length > maxSteps)
-    throw Error(`Expected 1–${maxSteps} actions`);
+    throw new InvalidStepCount(`Expected 1–${maxSteps} actions`);
   for (const s of steps) {
-    if (!s || !actions.includes(s.action)) throw Error("Unsupported action");
+    if (!s || usesReference(s) || !actions.includes(s.action))
+      throw Error("Unsupported action");
     const { action: a, x, y, w, h } = s;
     if (
       ["open", "type", "press", "label"].includes(a) &&
@@ -303,12 +430,14 @@ function validate(steps) {
       throw Error("Invalid text");
     if (a === "open") {
       const name = appName(s.text);
-      if (!appNames.includes(name)) throw Error("Unsupported app");
+      if (!appNames.includes(name))
+        throw new UnsupportedCommand("Unsupported app", openHint);
       s.text = name;
     }
     if (a === "press") {
       s.text = normalizeShortcut(s.text);
-      if (!chordOnly.test(s.text)) throw Error("Unsupported shortcut");
+      if (!chordOnly.test(s.text))
+        throw new UnsupportedCommand("Unsupported shortcut", shortcutHint);
     }
     if (a === "scroll" && (!Number.isInteger(s.dy) || Math.abs(s.dy) > 3000))
       throw Error("Invalid scroll amount");
@@ -323,28 +452,52 @@ function validate(steps) {
       y != null
     ) {
       if (![x, y].every((n) => Number.isFinite(n) && n >= 0 && n <= 1000))
-        throw Error("Invalid position");
+        throw new InvalidPosition("Invalid position");
     }
     if (
       ["box", "line", "copy_region"].includes(a) &&
       (![w, h].every((n) => Number.isFinite(n) && n > 0) ||
         x + w > 1000 ||
         y + h > 1000)
-    )
+    ) {
+      if (a === "copy_region" && (w == null || h == null))
+        throw new InvalidPosition("Invalid region");
       throw Error("Invalid region");
+    }
   }
+  return steps;
+}
+// Only model tool calls must declare an effect. Opensky's own commands
+// are checked locally without a model supplying their consequences.
+function validateModel(steps) {
+  validate(steps);
+  if (steps.some((step) => !effects.includes(step.effect)))
+    throw Error("The model sent an invalid response.");
   return steps;
 }
 module.exports = {
   chineseCommands,
+  cleanTranscript,
   spoken,
   withoutCommandPrefix,
   local,
+  navigation,
   normalizeShortcut,
   LocalCommands,
   programs,
   folders,
+  InvalidPosition,
+  InvalidStepCount,
+  UnsupportedCommand,
+  openHint,
+  shortcutHint,
+  supportsReferences,
+  usesReference,
+  referenceStep,
+  modelSteps,
+  modelTool,
   validate,
+  validateModel,
   tool,
   maxSteps,
 };

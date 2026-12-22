@@ -1,4 +1,5 @@
 const { whisperLanguage } = require("./languages");
+const { cleanTranscript } = require("./commands");
 const { translate } = require("./i18n");
 // The only configurable part of a local endpoint is its TCP port. Never follow
 // redirects, send API credentials or route local requests through a hosted fallback.
@@ -15,6 +16,11 @@ function endpoint(name, env = process.env) {
 let packaged = null;
 function usePackagedWhisper(server) {
   packaged = server;
+}
+function canPreviewSpeech(intervalMs) {
+  // The packaged server transcribes silence at startup. Use its time until
+  // a real clip gives us a better estimate. Keep neither clip.
+  return (packaged?.inferenceMs ?? 0) < intervalMs;
 }
 class WhisperUnavailable extends Error {
   constructor(
@@ -263,6 +269,7 @@ async function transcribe(wav, request, signal, language, tr) {
       "Local Whisper took more than {seconds} seconds. Try a shorter command or a smaller Whisper model.",
       tr,
     );
+  const started = performance.now();
   const res = await request(url + "/inference", {
     method: "POST",
     body: form,
@@ -277,6 +284,7 @@ async function transcribe(wav, request, signal, language, tr) {
       );
     throw timeout(error);
   });
+  if (requestSignal.aborted) throw timeout(requestSignal.reason);
   if (!res.ok)
     throw Error("Local speech recognition failed. Check whisper-server.");
   const data = await res.json().catch((error) => {
@@ -284,12 +292,11 @@ async function transcribe(wav, request, signal, language, tr) {
       throw timeout(requestSignal.reason ?? error);
     throw Error("Local speech recognition failed. Check whisper-server.");
   });
+  if (requestSignal.aborted) throw timeout(requestSignal.reason);
   const text = data?.text;
   if (typeof text !== "string") throw Error("Missing local transcript.");
-  const trimmed = text
-    .trim()
-    .replace(/[.!?。]+$/u, "")
-    .trim();
+  if (server) server.inferenceMs = performance.now() - started;
+  const trimmed = cleanTranscript(text, language);
   if (hint && hint.replace(/[.。]+$/u, "") === trimmed) return "";
   return /^(?:\[.*\]|\(.*\)|♪.*|you|thank you|thanks for watching)$/i.test(
     trimmed,
@@ -300,10 +307,12 @@ async function transcribe(wav, request, signal, language, tr) {
 module.exports = {
   WhisperUnavailable,
   usePackagedWhisper,
+  canPreviewSpeech,
   studioId,
   endpoint,
   localModel,
   ready,
+  whisperReady,
   discover,
   localSetup,
   studioModel,

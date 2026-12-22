@@ -1,8 +1,11 @@
 const { serviceName } = require("./ai");
+const { googleLocationError } = require("./trouble");
+const { wholeMessage } = require("./chat-stream");
 const {
   normalizeBaseUrl,
   chatCompletionsPath,
   isLoopback,
+  isPrivateHost,
 } = require("./gateway-url");
 
 // Prove that a key works before replacing the connection someone already has.
@@ -27,6 +30,35 @@ class Refused extends Error {
     Object.assign(this, { text, values });
   }
 }
+class Unusable extends Error {}
+// A Google 400 can mean the service is unavailable in this location.
+// Read only a small error envelope, within the existing key-check deadline.
+async function googleRejection(body, signal) {
+  if (!body?.getReader) return;
+  const reader = body.getReader();
+  const cancel = () => reader.cancel().catch(() => {});
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    const bytes = Buffer.alloc(4096);
+    let size = 0;
+    while (!signal.aborted) {
+      const { done, value } = await reader.read();
+      if (signal.aborted) return;
+      if (done) {
+        const result = JSON.parse(bytes.toString("utf8", 0, size));
+        return googleLocationError(result?.error?.message);
+      }
+      if (size + value.byteLength > bytes.length) return;
+      bytes.set(value, size);
+      size += value.byteLength;
+    }
+  } catch {
+    // A malformed or interrupted reply is still a refusal.
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    reader.releaseLock();
+  }
+}
 async function checkKey(id, model, key, request = fetch) {
   const service = serviceName(id);
   const values = { service };
@@ -44,6 +76,7 @@ async function checkKey(id, model, key, request = fetch) {
           messages: [{ role: "user", content: "Hi" }],
         }),
       };
+  const signal = AbortSignal.timeout(10000);
   const response = await request(url, {
     ...init,
     headers: {
@@ -51,16 +84,21 @@ async function checkKey(id, model, key, request = fetch) {
       ...(init.body ? { "Content-Type": "application/json" } : {}),
     },
     redirect: "error",
-    signal: AbortSignal.timeout(10000),
+    signal,
   }).catch(() => {
     throw new Refused(
       "Couldn’t reach {service}. Check your internet connection, then try again.",
       values,
     );
   });
-  response.body?.cancel().catch(() => {});
   const { status } = response;
-  if (status === 401 || (header && [400, 403].includes(status)))
+  const location =
+    header === "x-goog-api-key" &&
+    status === 400 &&
+    (await googleRejection(response.body, signal));
+  response.body?.cancel().catch(() => {});
+  if (location) throw new Refused(location);
+  if (status === 401 || status === 403 || (header && status === 400))
     throw new Refused(
       "{service} didn’t accept this key. Copy the whole key and try again.",
       values,
@@ -77,6 +115,11 @@ async function checkKey(id, model, key, request = fetch) {
     );
   if (status >= 500)
     throw new Refused("{service} isn’t answering. Try again soon.", values);
+  if (!(status >= 200 && status < 300))
+    throw new Refused(
+      "{service} didn’t accept the request. Check your access or try again.",
+      values,
+    );
 }
 
 // Red on the left, blue on the right. Only a model that sees can say so.
@@ -88,6 +131,8 @@ const likelySighted = (id) =>
   );
 const unlikely = (id) =>
   /embed|whisper|tts|rerank|moderation|dall-e|speech|guard/i.test(id);
+
+const modelId = /^[^\p{Cc}]{1,256}$/u;
 
 async function serverRequest(root, path, key, request, data, ms = 8000) {
   const response = await request(root + path, {
@@ -103,19 +148,24 @@ async function serverRequest(root, path, key, request, data, ms = 8000) {
     throw new Refused(
       "This server needs a key, or didn’t accept the one you entered.",
     );
-  if (!response.ok) throw Error("The server returned " + response.status);
-  return response.json();
+  if (!response.ok)
+    throw Object.assign(Error("The server returned " + response.status), {
+      status: response.status,
+    });
+  return response.json().catch(() => {
+    throw new Unusable();
+  });
 }
-async function sees(root, model, key, request) {
-  try {
-    const reply = await serverRequest(
+async function look(root, model, key, request) {
+  const ask = (limit) =>
+    serverRequest(
       root,
       chatCompletionsPath(root),
       key,
       request,
       {
         model,
-        max_tokens: 300,
+        ...limit,
         messages: [
           {
             role: "user",
@@ -131,17 +181,73 @@ async function sees(root, model, key, request) {
       },
       60000,
     );
-    const text = reply?.choices?.[0]?.message?.content;
-    return typeof text === "string" && /red\b[\s\S]*\bblue/i.test(text);
+  // Newer OpenAI and Azure models refuse this way of limiting a reply.
+  let limited = true;
+  let reply = await ask({ max_tokens: 300 }).catch((error) => {
+    if (error.status !== 400) throw error;
+    limited = false;
+    return ask();
+  });
+  // A model that thinks before it answers may need more room than that.
+  if (limited && reply?.choices?.[0]?.finish_reason === "length")
+    reply = await ask({ max_tokens: 4000 });
+  const text = answer(reply);
+  return /red\b[\s\S]*\bblue/i.test(text);
+}
+// The same rules as for a real request. Anything else would fail later, after
+// replacing a connection that worked.
+function answer(reply) {
+  let message;
+  try {
+    message = wholeMessage(reply);
+  } catch {}
+  const text = message?.content;
+  if (typeof text !== "string" || !text.trim() || message.tool_calls?.length)
+    throw new Unusable();
+  return text;
+}
+async function sees(root, model, key, request) {
+  try {
+    return await look(root, model, key, request);
   } catch (error) {
     if (error instanceof Refused) throw error;
     return false;
   }
 }
-// Find out what a server has and which models can see. Sends only a tiny test
-// picture, one model at a time, since loading one can fill the memory.
-async function inspectServer(address, key, request = fetch) {
+function localServer(root) {
+  const { hostname } = new URL(root);
+  return isLoopback(hostname) || isPrivateHost(hostname);
+}
+
+// Find out what a server has and which models can see.
+// Azure lists its base models, not the names people gave their own copies, so
+// a typed name is tested by itself.
+async function inspectServer(address, key, request = fetch, name = "") {
   const root = normalizeBaseUrl(address);
+  const open = root.startsWith("http:") && !isLoopback(new URL(root).hostname);
+  if (name) {
+    if (typeof name !== "string" || !modelId.test(name.trim()))
+      throw new Refused("That model name can’t be used.");
+    const id = name.trim();
+    try {
+      const passed = await look(root, id, key, request);
+      return {
+        root,
+        open,
+        models: [{ id, sees: passed || null, named: true }],
+      };
+    } catch (error) {
+      if (error instanceof Refused) throw error;
+      throw new Refused(
+        error instanceof Unusable
+          ? "“{name}” didn’t give a usable answer. Check the name, or try another model."
+          : error.status
+            ? "The server didn’t accept “{name}”. Check the name."
+            : "No answer from this address.",
+        { name: id },
+      );
+    }
+  }
   const listPath = chatCompletionsPath(root).replace(
     "/chat/completions",
     "/models",
@@ -149,16 +255,33 @@ async function inspectServer(address, key, request = fetch) {
   const list = await serverRequest(root, listPath, key, request).catch(
     (error) => {
       if (error instanceof Refused) throw error;
+      // A server can reject the list request but still accept a named model.
+      if ([400, 404, 405, 422, 501].includes(error.status)) return {};
       throw new Refused("No answer from this address.");
     },
   );
-  const ids = (Array.isArray(list?.data) ? list.data : [])
+  const deferred = localServer(root);
+  const listed = (Array.isArray(list?.data) ? list.data : [])
     .map((m) => m?.id)
-    .filter((id) => typeof id === "string" && /^[^\p{Cc}]{1,256}$/u.test(id))
+    .filter((id) => typeof id === "string" && modelId.test(id))
+    // Testing a name trims it. Never test a different ID from the selection.
+    .filter((id) => !deferred || id === id.trim())
     .filter((id) => !unlikely(id));
+  const ids = [...new Set(listed)];
   if (!ids.length)
-    throw new Refused("This server didn’t list any models. Load one first.");
+    throw new Refused(
+      "This server didn’t list any models. Load one, or type its name.",
+    );
   ids.sort((a, b) => Number(likelySighted(b)) - Number(likelySighted(a)));
+  // A completion can load gigabytes of weights and displace the running
+  // model. Let people choose from the catalogue before asking for a picture.
+  if (deferred)
+    return {
+      root,
+      open,
+      deferred,
+      models: ids.slice(0, 200).map((id) => ({ id, sees: null })),
+    };
   // A hosted catalogue can have hundreds. Test a few and leave the rest open.
   const test = ids.slice(0, 4);
   const models = [];
@@ -169,10 +292,6 @@ async function inspectServer(address, key, request = fetch) {
     (a, b) =>
       Number(b.sees ?? 0.5) - Number(a.sees ?? 0.5) || a.id.localeCompare(b.id),
   );
-  return {
-    root,
-    models,
-    open: root.startsWith("http:") && !isLoopback(new URL(root).hostname),
-  };
+  return { root, models, open };
 }
-module.exports = { checkKey, inspectServer, Refused, testPicture };
+module.exports = { checkKey, inspectServer, localServer, Refused, testPicture };

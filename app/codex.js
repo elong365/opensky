@@ -3,36 +3,70 @@ const { createHash } = require("node:crypto");
 const { createInterface } = require("node:readline");
 const { homedir, tmpdir } = require("node:os");
 const { join, dirname, delimiter } = require("node:path");
-const { existsSync, realpathSync } = require("node:fs");
-const { tool, validate, maxSteps, LocalCommands } = require("./commands");
+const {
+  existsSync,
+  realpathSync,
+  statSync,
+  accessSync,
+  constants,
+} = require("node:fs");
+const {
+  validate,
+  maxSteps,
+  navigation,
+  LocalCommands,
+  InvalidPosition,
+  UnsupportedCommand,
+  usesReference,
+} = require("./commands");
+const { View, desktopTool } = require("./zoom");
+const { complete } = require("./complete");
 const { ready, transcribe } = require("./local-services");
 const { instructions } = require("./realtime");
 const { Speech, noTranscript } = require("./speech");
 const { takeProviderEnvironment } = require("./providers");
 const { connectorPath } = require("./connector");
 
+const homebrew = ["/opt/homebrew/bin", "/usr/local/bin"];
+// Finder's PATH may omit Homebrew even when npm installed the launcher.
+function macNode(dir, search) {
+  for (const bin of [dir, ...search, ...homebrew]) {
+    if (!bin.startsWith("/")) continue;
+    const node = join(bin, "node");
+    try {
+      if (!statSync(node).isFile()) continue;
+      accessSync(node, constants.X_OK);
+      return node;
+    } catch {
+      // Try the next installation.
+    }
+  }
+}
+
 function command() {
   const own = connectorPath();
   if (own && existsSync(own)) return [own, []];
   const win = process.platform === "win32";
   const home = homedir();
+  const search = (process.env.PATH || "").split(delimiter);
   const folders = [
     join(home, ".local", "bin"),
     join(home, ".codex", "packages", "standalone", "current", "bin"),
     ...(win
       ? [join(process.env.APPDATA || home, "npm")]
-      : [
-          "/opt/homebrew/bin",
-          "/usr/local/bin",
-          "/Applications/Codex.app/Contents/Resources",
-        ]),
-    ...(process.env.PATH || "").split(delimiter),
+      : [...homebrew, "/Applications/Codex.app/Contents/Resources"]),
+    ...search,
   ];
   for (const dir of folders.filter(Boolean)) {
     const file = join(dir, win ? "codex.exe" : "codex");
     if (existsSync(file)) {
       const real = realpathSync(file);
       if (!real.endsWith(".js")) return [file, []];
+      if (process.platform === "darwin") {
+        const node = macNode(dir, search);
+        if (node) return [node, [real]];
+        continue;
+      }
       const node = join(dirname(file), "node");
       return [existsSync(node) ? node : "node", [real]];
     }
@@ -99,7 +133,12 @@ class Server {
           });
           return;
         }
-        this.onEvent?.(msg);
+        // readline can deliver several lines before an await resumes. Let
+        // the preceding turn/start response bind its ID before dispatching
+        // the next line. receive still checks the live turn and thread.
+        queueMicrotask(() => {
+          if (!this.closed) this.onEvent?.(msg);
+        });
       } else this.pending.get(msg.id)?.(msg);
     });
   }
@@ -153,18 +192,6 @@ class Server {
   }
 }
 
-// Only exact, single navigation commands can bypass a ChatGPT turn.
-function navigation(step) {
-  return (
-    step?.action === "scroll" ||
-    step?.action === "open" ||
-    (step?.action === "press" &&
-      /^(?:primary\+[0-9tfl=-]|ctrl\+(?:shift\+)?tab|pageup|pagedown|left|right|up|down)$/.test(
-        step.text,
-      ))
-  );
-}
-
 // Remember only the last inline screenshot sent in this turn. A remote URL
 // could return different pixels on every request.
 function frameHash(url) {
@@ -175,6 +202,18 @@ function frameHash(url) {
   )
     return;
   return createHash("sha256").update(url).digest("hex");
+}
+
+// Ask for one new plan before dispatch. Never infer a full screenshot
+// from a missing rectangle, or run even the valid prefix of a bad batch.
+function correction(steps, error, { view, rounds }) {
+  if (Array.isArray(steps) && steps.some(usesReference)) return;
+  if (Array.isArray(steps) && steps.length > maxSteps)
+    return `Send at most ${maxSteps} actions including waits, then inspect the screen before continuing.`;
+  if (!view.region && error instanceof InvalidPosition)
+    return "Give x and y from 0 to 1000 on the latest image. For copy_region give x, y, w and h of the requested image. To copy text, use the app's Copy command. If the target is unclear, ask the user.";
+  if (rounds === 1 && error instanceof UnsupportedCommand)
+    return error.message + ". " + error.hint;
 }
 
 class Subscription {
@@ -211,6 +250,15 @@ class Subscription {
         (audio, signal) =>
           transcribe(audio, this.request, signal, this.language, this.tr),
         this.partial && ((text) => this.partial(text)),
+        (text) => {
+          // A screenshot may still have a qualifier. Only navigation and
+          // numbered controls can skip the longer pause.
+          const step = this.shortcuts.peek(text, this.language);
+          return (
+            (!step || navigation(step)) &&
+            complete(text, this.shortcuts, this.language)
+          );
+        },
       );
     }
     this.ready = this.start();
@@ -229,8 +277,10 @@ class Subscription {
     this.hasAudio = model.audio;
     // Recheck the live account catalog before requesting higher usage.
     this.tier = model.tiers.find((t) => t.id === this.speed)?.id;
-    if (this.tier) this.speech.pauseBlocks = 13;
+    // Fast can shorten a direct clip, but still allow a pause for thought.
+    if (this.tier && !this.localVoice) this.speech.pauseBlocks = 45;
     this.selected?.(model.id);
+    const tool = desktopTool(this);
     const { thread } = await this.server.request("thread/start", {
       model: model.id,
       modelProvider: "openai",
@@ -259,7 +309,7 @@ class Subscription {
     if (this.localVoice) return ready("whisper", this.request);
     if (!this.hasAudio)
       throw Error(
-        "This ChatGPT model needs local Whisper for voice. Enable it in Connection or use system dictation.",
+        "This ChatGPT model can’t hear you. Open Settings → Voice and turn speech into text on this computer.",
       );
   }
   audio(bytes) {
@@ -302,7 +352,9 @@ class Subscription {
         if (!this.closed && g === this.generation) this.done(result);
         return;
       }
-      if (navigation(step)) {
+      // Only an exact built-in screenshot command matches here. Keep both the
+      // transcript and the image local, with the usual clipboard review.
+      if (navigation(step) || step?.action === "copy_region") {
         const result = await this.act(validate([step]), true);
         if (this.closed || g !== this.generation) return;
         this.shortcuts.completed(step);
@@ -316,11 +368,11 @@ class Subscription {
       audio = null;
     }
     this.status("Looking…");
-    const url = await this.frame();
+    const view = new View(this);
+    const shot = await view.read(() => !this.closed && g === this.generation);
     if (this.closed || g !== this.generation) return;
+    const { image: url, hint } = shot;
     this.status("Thinking…");
-    const hint = this.observe && (await this.observe(url));
-    if (this.closed || g !== this.generation) return;
     const input = [
       { type: "image", url },
       ...(hint ? [{ type: "text", text: hint, text_elements: [] }] : []),
@@ -342,6 +394,7 @@ class Subscription {
       id: turn.id,
       reply: "",
       rounds: 0,
+      view,
       lastFrame: frameHash(url),
       frameChanged: false,
     };
@@ -364,14 +417,17 @@ class Subscription {
       if (p.tool !== "desktop" || ++active.rounds > 20)
         throw Error("Paused. Ask to continue.");
       const steps = p.arguments?.steps;
-      // Codex can exceed the schema limit by appending a wait. Let it
-      // replan once, before any input is sent. Never replay a partial batch.
-      if (
-        Array.isArray(steps) &&
-        steps.length > maxSteps &&
-        !active.replanned
-      ) {
-        active.replanned = true;
+      // Keep the turn blocked if validation fails. Another event can
+      // arrive before the transport handles the rejected promise.
+      active.pending = true;
+      let next;
+      try {
+        next = active.view.resolve(steps);
+      } catch (error) {
+        const fix = !active.replanned && correction(steps, error, active);
+        if (!fix) throw error;
+        active.replanned = { round: active.rounds, error };
+        active.reply = "";
         this.server.send({
           id,
           result: {
@@ -379,29 +435,35 @@ class Subscription {
             contentItems: [
               {
                 type: "inputText",
-                text: `No actions ran. Send at most ${maxSteps} actions including waits, then inspect the screen before continuing.`,
+                text:
+                  "Nothing ran in this call. Do not repeat earlier actions. " +
+                  fix,
               },
             ],
           },
         });
+        active.pending = false;
         return;
       }
-      active.pending = true;
-      let result;
+      let result, box;
       try {
-        result = await this.act(validate(steps));
+        box = next.box;
+        result = box
+          ? "Read only. No input sent."
+          : await active.view.act(next.steps);
       } catch (e) {
         if (this.current !== active) return;
         throw e;
       }
       if (this.current !== active) return;
       this.arm();
-      const imageUrl = await this.frame();
+      const shot = await active.view.read(() => this.current === active, box);
       if (this.current !== active) return;
-      const hint = this.observe && (await this.observe(imageUrl));
-      if (this.current !== active) return;
+      const { image: imageUrl, hint, prompt } = shot;
       const hash = frameHash(imageUrl);
-      const unchanged = hash && hash === active.lastFrame;
+      // Changing between a close-up and a full view always needs a picture,
+      // even if every pixel is the same color.
+      const unchanged = !prompt && hash && hash === active.lastFrame;
       // A wait immediately after a screen transition can leave the model
       // referring to the old target. Show the settled view once. Later waits
       // on the same screen still get just the result and fresh control hints.
@@ -414,6 +476,7 @@ class Subscription {
           type: "inputText",
           text: [
             result || "Executed",
+            prompt,
             repeatForWait &&
               "The screen stayed the same while waiting. Use the attached image.",
             unchanged &&
@@ -447,6 +510,8 @@ class Subscription {
       this.current = null;
       if (p.turn?.status !== "completed")
         throw Error(p.turn?.error?.message || "ChatGPT request interrupted.");
+      if (active.replanned?.round === active.rounds && !active.reply.trim())
+        throw active.replanned.error;
       this.done(active.reply || "Done");
     }
   }

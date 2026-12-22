@@ -5,7 +5,8 @@ const compact = { width: 240, height: 42 };
 // display edge may have to shift, but closing it should undo that shift.
 // Dragging either size establishes a new anchor on the current display.
 class BarBounds {
-  fit(screen, current, size = current) {
+  // At fractional scale Electron can report a larger size than we set.
+  fit(screen, current, size = this.last ?? current) {
     const { bounds, workArea } = screen.getDisplayMatching(current);
     // Electron can return a display even when the bar's screen is gone.
     if (
@@ -32,7 +33,7 @@ class BarBounds {
       this.center = area.x + area.width / 2;
       this.top = area.y + 7;
     } else if (current.x !== this.last?.x || current.y !== this.last?.y) {
-      this.center = current.x + current.width / 2;
+      this.center = current.x + (this.last?.width ?? current.width) / 2;
       this.top = current.y;
     }
     const x = Math.max(
@@ -50,4 +51,72 @@ class BarBounds {
     return this.last;
   }
 }
-module.exports = { compact, BarBounds };
+// The Dock or the taskbar took or gave back some room, for example for the icon
+// of an app that just opened. Nothing on the display moved, so clicks still
+// land where they should.
+const onlyRoom = (metrics) =>
+  Array.isArray(metrics) &&
+  metrics.length > 0 &&
+  metrics.every((metric) => metric === "workArea");
+
+// macOS can report an HDR change without naming a changed metric. Compare
+// the actual layout, including the primary display, before trusting that.
+function geometry({ bounds, scaleFactor, rotation }) {
+  const { x, y, width, height } = bounds;
+  if (
+    ![x, y, width, height, scaleFactor, rotation].every(Number.isFinite) ||
+    width <= 0 ||
+    height <= 0 ||
+    scaleFactor <= 0
+  )
+    return null;
+  return [x, y, width, height, scaleFactor, rotation].join(",");
+}
+
+function layout(screen) {
+  try {
+    const primary = screen.getPrimaryDisplay();
+    const displays = new Map();
+    for (const display of screen.getAllDisplays()) {
+      const { id } = display;
+      const frame = geometry(display);
+      if (
+        !frame ||
+        !Number.isSafeInteger(id) ||
+        id === -1 ||
+        id === -10 ||
+        displays.has(id)
+      )
+        return null;
+      displays.set(id, frame);
+    }
+    if (displays.get(primary.id) !== geometry(primary)) return null;
+    return { primary: primary.id, displays };
+  } catch {
+    return null;
+  }
+}
+
+function watchDisplays(screen, mac) {
+  let previous = mac && layout(screen);
+  return (display, metrics) => {
+    if (!mac) return onlyRoom(metrics);
+    const before = previous;
+    const after = (previous = layout(screen));
+    if (
+      !Array.isArray(metrics) ||
+      (metrics.length && !onlyRoom(metrics)) ||
+      !before ||
+      !after ||
+      before.primary !== after.primary ||
+      before.displays.size !== after.displays.size ||
+      !display?.bounds ||
+      after.displays.get(display.id) !== geometry(display)
+    )
+      return false;
+    for (const [id, frame] of before.displays)
+      if (after.displays.get(id) !== frame) return false;
+    return true;
+  };
+}
+module.exports = { compact, BarBounds, onlyRoom, watchDisplays };

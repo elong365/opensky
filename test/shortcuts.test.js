@@ -225,6 +225,37 @@ test("press commands accept key aliases and stay strict about non-chords", () =>
   for (const input of ["press enter then click", "press shift", "press f5"])
     assert.equal(local(input), undefined, input);
 });
+test("spoken modifiers keep an exact shortcut local without widening the model contract", () => {
+  for (const [input, text] of [
+    ["Press Command A", "primary+a"],
+    ["press control a", "ctrl+a"],
+    ["Press Shift Tab.", "shift+tab"],
+    ["Please press Command Shift P", "primary+shift+p"],
+    ["press option arrow right", "alt+right"],
+    ["press Ctrl page down", "ctrl+pagedown"],
+    ["press command .", "primary+."],
+  ]) {
+    assert.deepEqual(local(input), { action: "press", text }, input);
+  }
+  for (const input of [
+    "press command",
+    "press a b",
+    "press shift tab twice",
+    "press control a and click",
+    "don't press command a",
+    "press ctrl ++ a",
+  ])
+    assert.equal(local(input), undefined, input);
+  assert.throws(
+    () => validate([{ action: "press", text: "command a" }]),
+    /Unsupported shortcut/,
+  );
+  assert.deepEqual(local("type press Command A"), {
+    action: "type",
+    text: "press Command A",
+  });
+});
+
 test("malformed plus spellings are rejected by local, validate and batches", () => {
   for (const text of ["+delete", "ctrl++a", "ctrl+enter+", "plus", "+"]) {
     assert.equal(local("press " + text), undefined, text);
@@ -422,6 +453,13 @@ for (const Client of [LocalVision, Vercel])
         "Scroll down.",
         "A little more.",
         "Next tab.",
+        "Please press primary+.",
+        "Hey Opensky, could you press ctrl+.",
+        "Press Command .",
+        "Press  .",
+        "Press Enter.",
+        "往上滑。",
+        "往下滑！",
         "向下捲動。",
         "再滚动一点。",
         "按向左键。",
@@ -454,6 +492,13 @@ for (const Client of [LocalVision, Vercel])
         { action: "scroll", dy: 600 },
         { action: "scroll", dy: 200 },
         { action: "press", text: "ctrl+tab" },
+        { action: "press", text: "primary+." },
+        { action: "press", text: "ctrl+." },
+        { action: "press", text: "primary+." },
+        { action: "press", text: "." },
+        { action: "press", text: "enter" },
+        { action: "scroll", dy: -600 },
+        { action: "scroll", dy: 600 },
         { action: "scroll", dy: 600 },
         { action: "scroll", dy: 200 },
         { action: "press", text: "left" },

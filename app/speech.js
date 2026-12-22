@@ -1,3 +1,5 @@
+const { canPreviewSpeech } = require("./local-services");
+
 // The renderer sends 20 ms mono PCM16 blocks at the provider’s native rate.
 function wave(data, rate = 24000) {
   const h = Buffer.alloc(44);
@@ -16,9 +18,17 @@ function wave(data, rate = 24000) {
   return "data:audio/wav;base64," + Buffer.concat([h, data]).toString("base64");
 }
 function isLoud(data) {
+  return loudBlock(data, false);
+}
+function loudBlock(data, limitPeaks) {
+  // A single hit on a key can carry more energy than a whole vowel.
+  // Cap only its contribution to onset detection, never the recorded audio.
+  const threshold = 380;
+  const ceiling = limitPeaks ? (4 * threshold) ** 2 : Infinity;
   let power = 0;
-  for (let i = 0; i < data.length; i += 2) power += data.readInt16LE(i) ** 2;
-  return power > (data.length / 2) * 380 ** 2;
+  for (let i = 0; i < data.length; i += 2)
+    power += Math.min(data.readInt16LE(i) ** 2, ceiling);
+  return power > (data.length / 2) * threshold ** 2;
 }
 function noTranscript(client) {
   // Clear any provisional words so they don't look like an accepted command.
@@ -27,30 +37,51 @@ function noTranscript(client) {
   const message = "Whisper didn’t recognize a command. Try again or type it.";
   client.done(client.tr?.(message) ?? message);
 }
+// How long somebody can think in the middle of a sentence, in 20 ms blocks.
+// Give a speaker a full second to pick up the sentence, plus a little room
+// for the beginning of the next word to register.
+const thinkingBlocks = 60;
+const onsetBlocks = 4;
+const previewBlocks = 15;
 class Speech {
   constructor(start, submit, prepare, rate = 24000) {
     this.rate = rate;
-    this.pauseBlocks = 18;
+    // With direct audio there are no words yet to tell if this is a whole
+    // command. Only a known local shortcut can take the shorter path.
+    this.pauseBlocks = thinkingBlocks;
     this.prepare = prepare;
     this.start = start;
     this.submit = submit;
     this.reset();
   }
-  useLocalTranscription(recognize, onPartial) {
+  // `complete` says whether these words are a whole built-in command. It must
+  // not act on them.
+  useLocalTranscription(recognize, onPartial, complete = () => false) {
     this.pauseBlocks = 13;
     this.recognize = recognize;
     this.onPartial = onPartial;
+    this.complete = complete;
   }
   discardTranscript() {
     this.pending?.controller.abort();
     this.pending = null;
   }
   discardPartial() {
-    this.partialRequest?.controller.abort();
+    if (!this.partialRequest) return;
+    // Cancelling the response doesn't guarantee the server stopped working.
+    // Give the rest of this utterance to the final transcript.
+    this.skipPreviews = true;
+    this.partialRequest.controller.abort();
     this.partialRequest = null;
   }
   startPartial() {
-    if (!this.onPartial || this.parts.length < 12 || this.parts.length > 150)
+    if (
+      !this.onPartial ||
+      this.skipPreviews ||
+      this.parts.length < 12 ||
+      this.parts.length > 150 ||
+      !canPreviewSpeech(previewBlocks * 20)
+    )
       return;
     const controller = new AbortController();
     const request = { controller };
@@ -69,18 +100,80 @@ class Speech {
       });
   }
   async transcript(audio, signal, pending) {
-    if (pending) {
-      const text = await pending.result;
+    if (signal.aborted) {
+      pending?.controller.abort(signal.reason);
       signal.throwIfAborted();
-      if (pending.timeout) throw pending.timeout;
-      if (text) return text;
+    }
+    if (pending) {
+      // A voice trial owns its own signal. Once end() hands off the clip,
+      // reset() can no longer stop that local request.
+      const caller = signal === pending.controller.signal ? null : signal;
+      const cancel = () => pending.controller.abort(signal.reason);
+      caller?.addEventListener("abort", cancel, { once: true });
+      let text;
+      try {
+        text = await pending.result;
+      } finally {
+        caller?.removeEventListener("abort", cancel);
+      }
+      signal.throwIfAborted();
+      const { error, last } = pending;
+      // A timed-out clip already used the full Whisper budget. Other failures
+      // get one more try.
+      if (error && (last || error.cause?.name === "TimeoutError")) throw error;
+      if (text || last) return text;
     }
     return this.recognize(audio, signal);
+  }
+  // Turn what was said so far into text, on this computer only.
+  hear(last) {
+    const controller = new AbortController();
+    const pending = { controller, last };
+    this.pending = pending;
+    pending.result = this.recognize(
+      wave(Buffer.concat(this.parts), this.rate),
+      controller.signal,
+    )
+      .then(
+        (text) => (pending.text = text),
+        (error) => (pending.error = error),
+      )
+      .then(() => {
+        pending.settled = true;
+        if (this.pending === pending) this.decide();
+        return pending.text;
+      });
+  }
+  // The shortest pause is over. A whole command ends the request. Anything
+  // else gives the speaker time to go on.
+  decide() {
+    if (this.quiet < this.pauseBlocks || this.loud) return;
+    const { pending } = this;
+    if (!pending) return this.hear(true);
+    if (!pending.settled || pending.stale) return;
+    const { text, error, last } = pending;
+    if (text) {
+      if (this.complete(text)) this.end();
+    } else if (last || error?.cause?.name === "TimeoutError") this.end();
+    else this.hear(true);
+  }
+  end() {
+    if (this.pending?.stale) this.discardTranscript();
+    // The submitted turn now owns cancellation of the local request.
+    const { pending } = this;
+    this.pending = null;
+    const audio = wave(Buffer.concat(this.parts), this.rate);
+    this.reset();
+    // Local transcription may still be running and may never need a picture.
+    // Leave Stop in reach until the request actually asks for the screen.
+    if (!this.recognize) this.prepare?.();
+    this.submit(audio, pending);
   }
   reset() {
     this.discardTranscript();
     this.discardPartial();
     this.partialBlocks = 0;
+    this.skipPreviews = false;
     this.attempts = 0;
     this.parts = [];
     this.loud = 0;
@@ -90,12 +183,12 @@ class Speech {
   push(bytes) {
     const data = Buffer.from(bytes);
     if (data.length !== this.rate / 25) return;
-    const loud = isLoud(data);
+    const loud = loudBlock(data, !this.active && !!this.recognize);
     this.parts.push(data);
     if (!this.active) {
       if (this.parts.length > 14) this.parts.shift();
       this.loud = loud ? this.loud + 1 : 0;
-      if (this.loud >= 4) {
+      if (this.loud >= onsetBlocks) {
         const prefix = this.parts;
         this.start();
         this.parts = prefix;
@@ -103,47 +196,42 @@ class Speech {
         this.partialBlocks = 0;
       }
     } else {
-      if (loud && this.pending) this.discardTranscript();
+      this.loud = loud ? this.loud + 1 : 0;
+      const limit = this.recognize ? thinkingBlocks : this.pauseBlocks;
+      // Ignore brief noises in the middle of a pause. Near the end there
+      // isn't time to distinguish a noise from the start of the next word,
+      // so give the speaker the full pause again.
+      const talking =
+        loud &&
+        (this.quiet < this.pauseBlocks ||
+          this.loud >= onsetBlocks ||
+          this.quiet >= limit - onsetBlocks);
+      if (talking) this.discardTranscript();
+      else if (loud && this.pending) this.pending.stale = true;
       if (!loud) this.discardPartial();
-      if (loud && !this.partialRequest) {
+      if (talking && !this.partialRequest) {
         this.partialBlocks++;
-        if (this.partialBlocks >= 15) {
+        if (this.partialBlocks >= previewBlocks) {
           this.partialBlocks = 0;
           this.startPartial();
         }
       }
-      this.quiet = loud ? 0 : this.quiet + 1;
-      // Hide the bar while waiting for the end of speech. The screenshot itself
-      // is still acquired at submission so a resumed sentence gets a fresh view.
-      if (this.quiet === this.pauseBlocks - 7) {
-        this.prepare?.();
-        // Only Whisper can start early. Keep every action, screenshot and
-        // remote request behind the normal end-of-speech boundary.
-        // Limit repeat work on the local server during longer dictation.
-        if (this.recognize && this.parts.length <= 150 && this.attempts < 2) {
-          this.attempts++;
-          const controller = new AbortController();
-          const clip = wave(Buffer.concat(this.parts), this.rate);
-          // A timed-out clip already used the full Whisper budget. Report it
-          // only if this pause ends the sentence. Other failures can retry.
-          const pending = { controller };
-          pending.result = this.recognize(clip, controller.signal).catch(
-            (error) => {
-              if (error?.cause?.name === "TimeoutError")
-                pending.timeout = error;
-            },
-          );
-          this.pending = pending;
-        }
+      this.quiet = talking ? 0 : this.quiet + 1;
+      // Only Whisper can start early. Keep every action, screenshot and remote
+      // request behind the end of speech. Limit repeat work on the local
+      // server during longer dictation.
+      if (
+        this.recognize &&
+        this.quiet === this.pauseBlocks - 7 &&
+        this.parts.length <= 150 &&
+        this.attempts < 2
+      ) {
+        this.attempts++;
+        this.hear(false);
       }
-      if (this.quiet >= this.pauseBlocks || this.parts.length >= 1500) {
-        // The submitted turn now owns cancellation of the local request.
-        const pending = this.pending;
-        this.pending = null;
-        const audio = wave(Buffer.concat(this.parts), this.rate);
-        this.reset();
-        this.submit(audio, pending);
-      }
+      if ((!loud && this.quiet >= limit) || this.parts.length >= 1500)
+        this.end();
+      else if (this.recognize) this.decide();
     }
   }
 }

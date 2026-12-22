@@ -6,11 +6,25 @@ const dismiss = (label) => ({ label, act: "dismiss" });
 const retry = { label: "Try again", act: "retry" };
 const another = { label: "Use another AI", act: "setup:ai" };
 
+// Google gives the same reason during its key check and Live setup.
+// Never show arbitrary provider text, even if it starts with this reason.
+const unavailableHere =
+  "Gemini isn’t available in your location. Choose another AI.";
+function googleLocationError(reason) {
+  if (
+    typeof reason === "string" &&
+    /^User location is not supported for the API use\.?$/i.test(reason.trim())
+  )
+    return unavailableHere;
+}
+
 function kind(message, connection) {
   if (/microphone/i.test(message)) return "microphone";
   if (/Accessibility in Settings/.test(message)) return "access";
   if (/Windows blocked input/.test(message)) return "protected";
   if (connection === "chatgpt") {
+    if (message.startsWith("This ChatGPT model can’t hear you."))
+      return "voiceModel";
     if (/Sign in with ChatGPT|Codex CLI|launch Codex/.test(message))
       return "signedOut";
     if (/usage limit|rate limit|quota|limit reached/i.test(message))
@@ -22,17 +36,33 @@ function kind(message, connection) {
   }
   if (/rate limit|quota|more credits|usage limit/i.test(message))
     return "limit";
+  if (connection === "here" && /download/i.test(message)) return "missing";
   if (
     /network|DNS|could not (?:reach|resolve)|timed out|refused|disconnected|lost the connection|fetch failed|connection failed/i.test(
       message,
     )
-  )
+  ) {
+    if (connection === "here") return "onDevice";
     return ["custom", "ollama", "studio", "minicpm"].includes(connection)
       ? "server"
       : "offline";
-  if (connection === "here" && /download/i.test(message)) return "missing";
+  }
   if (connection === "here")
     return /couldn’t start|server/.test(message) ? "onDevice" : "other";
+  // Keep model-specific advice separate from a failure to reach the server.
+  // For translated timeouts the original template still has {seconds}.
+  if (
+    connection === "ollama" &&
+    message === "Choose an installed Ollama model with vision support."
+  )
+    return "vision";
+  if (
+    ["ollama", "studio"].includes(connection) &&
+    /^The local model took more than (?:\{seconds\}|\d+) seconds to reply\. Try a smaller model or a shorter request\.$/.test(
+      message,
+    )
+  )
+    return "slowModel";
   if (/Start Ollama|local (?:API|server|model)|Ollama/i.test(message))
     return "server";
   return "other";
@@ -49,6 +79,12 @@ function trouble(message, { connection, platform, tr, original = message }) {
   );
   const id = kind(original, connection);
   const pages = {
+    voiceModel: {
+      title: "Voice couldn’t start",
+      text: original,
+      left: dismiss("Type instead"),
+      right: { label: "Settings", act: "settings", page: "voice" },
+    },
     microphone: {
       title: "Opensky can’t hear you",
       text: "Check that the microphone is on and that Opensky may use it. You can still type.",
@@ -62,8 +98,9 @@ function trouble(message, { connection, platform, tr, original = message }) {
       right: { label: "Turn on", act: "setup:access" },
     },
     protected: {
-      title: "Windows protects this window",
-      text: "It’s running as administrator, so Opensky can’t click here. You can do this step, then carry on.",
+      // SendInput reports how many events went through, not why it stopped.
+      title: "Windows blocked this step",
+      text: "This can happen in apps running as administrator. Check the result and finish this step before you carry on.",
       left: dismiss("Stop"),
       right: { label: "Carry on", act: "carry" },
     },
@@ -94,6 +131,18 @@ function trouble(message, { connection, platform, tr, original = message }) {
       left: dismiss("OK"),
       right: retry,
     },
+    vision: {
+      title: "That didn’t work",
+      text: original,
+      left: dismiss("OK"),
+      right: another,
+    },
+    slowModel: {
+      title: "Your server isn’t answering",
+      text: message,
+      left: another,
+      right: retry,
+    },
     server: {
       title: "Your server isn’t answering",
       text: ["ollama", "studio", "minicpm"].includes(connection)
@@ -118,7 +167,10 @@ function trouble(message, { connection, platform, tr, original = message }) {
       title: "That didn’t work",
       text: message,
       left: dismiss("OK"),
-      right: retry,
+      right:
+        connection === "gemini" && original === unavailableHere
+          ? another
+          : retry,
     },
   };
   const page = pages[id];
@@ -158,15 +210,29 @@ function unanswered(why, effect, tr) {
     right: { label: tr(timeout ? "Ask me again" : "Try again"), act: "carry" },
   };
 }
-function unsure(tr) {
+function unsure(tr, reason, canLook = true) {
+  const advice = {
+    scroll:
+      "I couldn’t confirm the scroll. Check whether you reached the edge or move the pointer over the list.",
+    type: "Check the text in the field before typing again. I couldn’t confirm it appeared.",
+    press: "Check which field has the keyboard before pressing the key again.",
+    state:
+      "The control didn’t confirm its new state. Check it before clicking again.",
+    open: "Check whether the app opened behind another window.",
+  };
   return {
     id: "unsure",
     title: tr("Did that work?"),
     text: tr(
-      "Opensky clicked, but nothing on screen changed. It stopped so it doesn’t click twice.",
+      advice[reason] ??
+        "Opensky couldn’t confirm the result. It stopped to avoid a second click.",
     ),
-    left: dismiss(tr("Stop")),
-    right: { label: tr("Look again"), act: "carry" },
+    ...(canLook
+      ? {
+          left: dismiss(tr("Stop")),
+          right: { label: tr("Look again"), act: "carry" },
+        }
+      : { right: dismiss(tr("OK")) }),
   };
 }
-module.exports = { trouble, unanswered, unsure, kind };
+module.exports = { trouble, unanswered, unsure, kind, googleLocationError };

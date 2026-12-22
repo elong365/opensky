@@ -11,7 +11,8 @@ let prefs,
   single = false,
   // What stopped the current screen, if something did.
   trouble = "",
-  asked = false,
+  guideVisit,
+  accessChecked = false,
   token = 0,
   task = 0,
   taskDone = false,
@@ -131,7 +132,7 @@ function go(next, problem = "") {
   token++;
   trouble = problem;
   step = next;
-  if (next !== "voice") asked = false;
+  if (next !== "access" || problem) accessChecked = false;
   scene.climb(heights[next]);
   $("win").classList.toggle("bright", next === "ready");
   rail();
@@ -197,8 +198,10 @@ const screens = {
     );
     demo(text, canvas, mark, stop);
   },
-  mic() {
-    if (prefs.platform === "linux" && !prefs.packagedVoice) {
+  mic(ready = false) {
+    if (prefs.platform === "linux" && !prefs.packagedVoice && !ready) {
+      const visit = token;
+      const next = primary(tr("Checking…"), withoutVoice, { disabled: true });
       show(
         h(".stage.in", null, h(".micbig.no", null, draw("mic"))),
         copy(
@@ -208,14 +211,34 @@ const screens = {
           ),
         ),
         foot(
-          link(tr("Open the guide"), () => sky.invoke("getKey", "voiceGuide")),
-          primary(tr("Type for now"), withoutVoice),
+          link(tr("Open the guide"), () => {
+            guideVisit = visit;
+            return sky.invoke("getKey", "voiceGuide");
+          }),
+          next,
         ),
       );
+      // Check only the configured loopback server. Leave the microphone off
+      // until the person presses the button, even if the server is ready.
+      sky
+        .invoke("setup", "checkWhisper")
+        .catch(() => false)
+        .then((available) => {
+          if (visit !== token) return;
+          if (available) {
+            guideVisit = undefined;
+            screens.mic(true);
+            view.querySelector("h1")?.focus();
+            return;
+          }
+          next.textContent = tr("Type for now");
+          next.disabled = false;
+        });
       return;
     }
+    const linuxRetry = prefs.platform === "linux" && trouble === "mic";
     const off =
-      trouble === "mic" ||
+      (trouble === "mic" && !linuxRetry) ||
       (mac() && ["settings", "restricted"].includes(prefs.permissions.mic));
     const act = off ? micSettings : askMicrophone;
     const button = h(
@@ -225,27 +248,40 @@ const screens = {
     );
     show(
       h(".stage.in", null, button),
-      off
+      linuxRetry
         ? copy(
             tr("The microphone is off"),
             tr(
-              mac()
-                ? "Wrong button? Easy to fix. macOS only asks once, so the switch is now in System Settings. Opensky takes you straight to it."
-                : "Windows keeps the switch in Settings. Opensky takes you straight to it.",
+              "Voice couldn’t start. You can skip this and type, then try again later.",
             ),
           )
-        : copy(
-            tr("Let Opensky hear you"),
-            tr(
-              mac()
-                ? "Press the button, then choose Allow when your Mac asks. Your speech turns into text right on this Mac."
-                : "Press the button and start talking. Your speech turns into text right on this computer.",
+        : off
+          ? copy(
+              tr("The microphone is off"),
+              tr(
+                mac()
+                  ? "Wrong button? Easy to fix. macOS only asks once, so the switch is now in System Settings. Opensky takes you straight to it."
+                  : "Windows keeps the switch in Settings. Opensky takes you straight to it.",
+              ),
+            )
+          : copy(
+              tr("Let Opensky hear you"),
+              tr(
+                mac()
+                  ? "Press the button, then choose Allow when your Mac asks. Your speech turns into text right on this Mac."
+                  : "Press the button and start talking. Your speech turns into text right on this computer.",
+              ),
             ),
-          ),
       foot(
         link(tr(off ? "Type instead" : "Continue without voice"), withoutVoice),
         primary(
-          tr(off ? "Open Microphone Settings" : "Turn on microphone"),
+          tr(
+            linuxRetry
+              ? "Try again"
+              : off
+                ? "Open Microphone Settings"
+                : "Turn on microphone",
+          ),
           act,
         ),
       ),
@@ -455,16 +491,42 @@ const screens = {
     );
     const bar = h("i");
     const next = primary(tr("Download"), null, { disabled: true });
+    const cancel = link(tr("Cancel"), () => change("cancel"));
+    cancel.hidden = true;
+    const description = tr(
+      "Your screen and voice stay here. Works offline once downloaded.",
+    );
     show(
       copy(
         tr("Private on {computer}", { computer: here() }),
-        tr("Your screen and voice stay here. Works offline once downloaded."),
+        description,
         true,
       ),
       h(".card.in.d2", null, memory, storage, model, h(".prog", null, bar)),
-      foot(next),
+      foot(cancel, next),
     );
     const mine = token;
+    let busy = false;
+    const working = (value) => {
+      busy = cancel.disabled = next.disabled = value;
+    };
+    const change = async (action) => {
+      if (busy || mine !== token) return;
+      working(true);
+      try {
+        const state = await sky.invoke("onDevice", action);
+        if (mine !== token) return;
+        working(false);
+        $("sub").textContent = description;
+        update(state);
+      } catch (error) {
+        if (mine !== token) return;
+        $("sub").textContent = tr(reason(error));
+        next.textContent = tr("Check again");
+        next.onclick = () => change("check");
+        working(false);
+      }
+    };
     const gb = (bytes) => (bytes / 1e9).toFixed(1);
     const update = (state) => {
       if (mine !== token) return;
@@ -473,7 +535,7 @@ const screens = {
         size: needs.memory,
       });
       memory.state(ram >= needs.memory ? "ok" : "no", Math.round(ram) + " GB");
-      const room = state.have ? true : free >= needs.storage;
+      const room = state.have || free >= needs.storage;
       storage.querySelector("small").textContent = room
         ? tr("Needs {size} GB free", { size: needs.storage })
         : tr("Free {size} GB, then check again", {
@@ -481,10 +543,11 @@ const screens = {
           });
       storage.state(
         room ? "ok" : "no",
-        tr("{size} GB free", { size: Math.floor(free) }),
+        tr("{size} GB free", { size: Math.floor(free * 10) / 10 }),
       );
       bar.style.width = (100 * state.done) / (state.total || 1) + "%";
-      next.disabled = false;
+      const active = state.state === "getting" || state.state === "checking";
+      cancel.hidden = !active;
       const amount = tr("{done} of {total} GB", {
         done: gb(state.done),
         total: gb(state.total),
@@ -493,33 +556,24 @@ const screens = {
         model.state("ok", tr("Ready"));
         bar.style.width = "100%";
         next.textContent = tr("Continue");
-        next.onclick = async () => {
-          next.disabled = true;
-          await use();
-          after();
-        };
-      } else if (state.state === "getting") {
-        model.state("go", amount);
+        next.onclick = use;
+      } else if (active) {
+        model.state("go", state.state === "checking" ? tr("Checking") : amount);
         next.textContent = tr("Continue while it downloads");
-        next.onclick = async () => {
-          await use();
-          after();
-        };
-      } else if (state.state === "checking") {
-        model.state("go", tr("Checking"));
-        next.textContent = tr("Continue while it downloads");
+        next.onclick = use;
       } else {
         const stopped = ["stopped", "failed", "changed"].includes(state.state);
+        const resume = state.done > 0;
         model.state(
           stopped ? "no" : "",
-          stopped ? amount : gb(state.total) + " GB",
+          resume ? amount : gb(state.total) + " GB",
         );
         if (stopped)
           $("sub").textContent = tr(
             "The download stopped. What’s here is kept. Check your internet connection, then carry on.",
           );
         next.textContent = tr(
-          !room ? "Check again" : stopped ? "Resume" : "Download",
+          !room ? "Check again" : resume ? "Resume" : "Download",
         );
         if (!state.supported) {
           $("sub").textContent = tr(
@@ -534,23 +588,34 @@ const screens = {
           );
           next.textContent = tr("Choose another way");
           next.onclick = () => go("ai");
-        } else
-          next.onclick = () =>
-            sky.invoke("onDevice", room ? "download" : "check").then(update);
+        } else next.onclick = () => change(room ? "download" : "check");
       }
     };
     const use = async () => {
-      prefs = await sky.invoke("connect", {
-        connection: "here",
-        model: "qwen3-vl-2b",
-      });
+      if (busy || mine !== token) return;
+      working(true);
+      try {
+        const saved = await sky.invoke("connect", {
+          connection: "here",
+          model: "qwen3-vl-2b",
+        });
+        if (mine !== token) return;
+        prefs = saved;
+      } catch (error) {
+        if (mine !== token) return;
+        $("sub").textContent = tr(reason(error));
+        working(false);
+        return;
+      }
+      after();
     };
     download = update;
-    update(await sky.invoke("onDevice", "check"));
+    await change("check");
   },
   key() {
     let service,
       choice,
+      attempt = 0,
       mine = token;
     const field = h("input.field", {
       type: "text",
@@ -565,18 +630,22 @@ const screens = {
     const next = primary(
       tr("Continue"),
       async () => {
+        const request = ++attempt;
         next.disabled = true;
         next.textContent = tr("Checking…");
         try {
-          prefs = await sky.invoke("connect", {
+          const saved = await sky.invoke("connect", {
             connection: choice.connection,
             model: choice.id,
             key: field.value.trim(),
           });
+          if (mine !== token || request !== attempt) return;
+          if (!saved) return read();
+          prefs = saved;
           field.value = "";
-          if (mine === token) after();
+          after();
         } catch (error) {
-          if (mine !== token) return;
+          if (mine !== token || request !== attempt) return;
           tag.replaceChildren(h("i.st.no"), tr("Not accepted"));
           note.replaceChildren(
             h("p.tip.warn", { role: "alert" }, tr(reason(error))),
@@ -716,22 +785,44 @@ const screens = {
       placeholder: tr("Key, only if your server needs one"),
       autocomplete: "off",
     });
+    const unlisted = tr("Model name, if it isn’t listed");
+    const named = h("input.field.short", {
+      "aria-label": unlisted,
+      placeholder: unlisted,
+      autocomplete: "off",
+      spellcheck: "false",
+      hidden: true,
+    });
     const tag = h("span.tag");
     const note = h("div");
     const below = h("div");
     const next = primary(tr("Connect"), connect, { disabled: true });
     let chosen;
+    // Only the latest test counts, and only until one of its inputs changes.
+    let attempt = 0;
+    // Saves the chosen model. Until one is chosen, the button tests instead.
+    let save;
+    const step = () => {
+      const testing = !save || !!named.value.trim();
+      next.textContent = tr(testing ? "Connect" : "Continue");
+      next.onclick = testing ? connect : save;
+    };
+    function forget() {
+      attempt++;
+      chosen = save = null;
+      tag.replaceChildren();
+      below.replaceChildren();
+      next.disabled = !/^https?:\/\/[^/\s]+/i.test(address.value.trim());
+      step();
+    }
     function read() {
-      chosen = null;
+      named.hidden = true;
+      named.value = "";
+      forget();
       const value = address.value.trim();
       const local = /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i;
       const open = /^http:/i.test(value) && !local.test(value);
-      tag.replaceChildren();
-      below.replaceChildren();
       key.hidden = false;
-      next.disabled = !/^https?:\/\/[^/\s]+/i.test(value);
-      next.textContent = tr("Connect");
-      next.onclick = connect;
       note.replaceChildren(
         safe(
           open
@@ -746,73 +837,124 @@ const screens = {
         ),
       );
     }
-    async function connect() {
+    function begin(status) {
       next.disabled = true;
-      tag.replaceChildren(h("i.st.go"), tr("Testing"));
-      below.replaceChildren();
+      if (status) tag.replaceChildren(h("i.st.go"), status);
+      const run = ++attempt;
+      return () => mine === token && run === attempt;
+    }
+    async function connect() {
       const tested = address.value.trim();
+      const secret = key.value;
+      const name = named.value.trim();
+      const current = begin(name ? tr("Testing") : tr("Connecting"));
+      below.replaceChildren();
+      save = null;
       try {
-        const { models, root } = await sky.invoke(
+        const { models, root, deferred } = await sky.invoke(
           "inspectServer",
           tested,
-          key.value,
+          secret,
+          name,
         );
-        if (mine !== token || tested !== address.value.trim()) return;
-        const usable = models.filter((m) => m.sees !== false);
-        if (!usable.length)
-          throw Error(
-            "None of its models can see pictures. Load one that can.",
+        if (!current()) return;
+        named.hidden = false;
+        named.value = "";
+        const visible = models.slice(0, 40);
+        function showModels() {
+          const first = visible.find((m) => m.sees !== false);
+          if (!first)
+            throw Error(
+              "None of its models can see pictures. Load one that can, or type its name.",
+            );
+          tag.replaceChildren(h("i.st.ok"), tr("Connected"));
+          key.hidden = true;
+          chosen = first.id;
+          below.replaceChildren(
+            choices(
+              tr("Model"),
+              visible.map((m) => ({
+                value: m.id,
+                title: m.id,
+                detail: tr(
+                  m.sees
+                    ? "Can see your screen. Passed a quick test."
+                    : m.sees === false
+                      ? "Can’t see pictures, so it can’t help on screen."
+                      : m.named
+                        ? "It answers, but may not see pictures."
+                        : "Not tested yet.",
+                ),
+                badge:
+                  m === first &&
+                  (deferred || m.sees) &&
+                  !m.named &&
+                  tr("Suggested"),
+                disabled: m.sees === false,
+              })),
+              chosen,
+              (id) => {
+                if (id === chosen) return;
+                attempt++;
+                chosen = id;
+                tag.replaceChildren(h("i.st.ok"), tr("Connected"));
+                next.disabled = false;
+              },
+            ),
           );
-        tag.replaceChildren(h("i.st.ok"), tr("Connected"));
-        key.hidden = true;
-        chosen = usable[0].id;
-        below.replaceChildren(
-          choices(
-            tr("Model"),
-            models.slice(0, 40).map((m, i) => ({
-              value: m.id,
-              title: m.id,
-              detail: tr(
-                m.sees
-                  ? "Can see your screen. Passed a quick test."
-                  : m.sees === false
-                    ? "Can’t see pictures, so it can’t help on screen."
-                    : "Not tested yet.",
-              ),
-              badge: !i && m.sees && tr("Suggested"),
-              disabled: m.sees === false,
-            })),
-            chosen,
-            (id) => {
-              chosen = id;
-            },
-          ),
-        );
-        next.textContent = tr("Continue");
-        next.onclick = async () => {
-          next.disabled = true;
+        }
+        showModels();
+        save = async () => {
+          const model = chosen;
+          const valid = begin(deferred && tr("Testing"));
           try {
-            prefs = await sky.invoke("connect", {
+            if (deferred) {
+              const checked = await sky.invoke(
+                "inspectServer",
+                root,
+                secret,
+                model,
+              );
+              if (!valid()) return;
+              if (checked.models[0]?.id !== model || !checked.models[0].sees) {
+                visible.find((m) => m.id === model).sees = false;
+                showModels();
+                next.disabled = false;
+                return;
+              }
+            }
+            const saved = await sky.invoke("connect", {
               connection: "custom",
-              model: chosen,
-              key: key.value,
+              model,
+              key: secret,
               address: root,
             });
+            if (!valid()) return;
+            if (!saved) return read();
+            prefs = saved;
             key.value = "";
-            if (mine === token) after();
+            after();
           } catch (error) {
-            problem(error);
+            if (valid()) problem(error);
           }
         };
+        step();
       } catch (error) {
-        if (mine === token && tested === address.value.trim()) problem(error);
+        if (current()) problem(error);
         return;
       }
       next.disabled = false;
     }
     function problem(error) {
+      save = null;
+      key.hidden = false;
       const text = reason(error);
       const silent = text === tr("No answer from this address.");
+      const nameable = [
+        "This server didn’t list any models. Load one, or type its name.",
+        "None of its models can see pictures. Load one that can, or type its name.",
+      ].some((known) => text === known || text === tr(known));
+      if (nameable) named.hidden = false;
       tag.replaceChildren(
         h("i.st.no"),
         tr(silent ? "No answer" : "Not connected"),
@@ -829,11 +971,19 @@ const screens = {
         ),
       );
       next.disabled = false;
-      next.textContent = tr("Try again");
-      next.onclick = connect;
+      step();
+      if (!nameable) next.textContent = tr("Try again");
     }
     address.oninput = read;
-    for (const field of [address, key])
+    key.oninput = forget;
+    named.oninput = () => {
+      attempt++;
+      if (save) tag.replaceChildren(h("i.st.ok"), tr("Connected"));
+      else tag.replaceChildren();
+      next.disabled = false;
+      step();
+    };
+    for (const field of [address, key, named])
       field.onkeydown = (event) => {
         if (event.key === "Enter" && !next.disabled) next.click();
       };
@@ -845,7 +995,15 @@ const screens = {
         ),
         true,
       ),
-      h(".card.in.d2", null, h(".keyw", null, address, tag), key, note, below),
+      h(
+        ".card.in.d2",
+        null,
+        h(".keyw", null, address, tag),
+        key,
+        named,
+        note,
+        below,
+      ),
       foot(next),
     );
     if (prefs.customBaseUrl) address.value = prefs.customBaseUrl;
@@ -854,8 +1012,9 @@ const screens = {
   access() {
     const { input, screen } = prefs.permissions;
     const fine = (state) =>
-      state === "ready" || (!mac() && state === "test" && asked);
+      state === "ready" || (state === "test" && accessChecked);
     const all = fine(input) && fine(screen);
+    const help = (fine(input) ? screen : input) === "help";
     const row = (kind, title, text, state, off) => {
       if (fine(state)) return line("ok", title, text, tr("On"));
       const skipped = trouble === "later" || state === "help";
@@ -864,7 +1023,11 @@ const screens = {
         { onclick: () => openAccess(kind) },
         h("span.st" + (skipped ? ".no" : "")),
         words(title, skipped ? off : text),
-        h("span.r", null, h("span.btn.sec.sm", null, tr("Turn on"))),
+        h(
+          "span.r",
+          null,
+          h("span.btn.sec.sm", null, tr(state === "help" ? "Help" : "Turn on")),
+        ),
       );
     };
     const heading = all
@@ -881,7 +1044,9 @@ const screens = {
             "Let Opensky help on screen",
             mac()
               ? "macOS asks you to allow two things. Drag Opensky into each list and you’re done."
-              : "Your desktop asks once. Pick a screen, turn on remote interaction, then press Share.",
+              : prefs.gnome
+                ? "Your desktop asks once. Pick a screen, turn on remote interaction, then press Share."
+                : "Opensky checks one picture of your screen on this computer, then discards it.",
           ];
     show(
       copy(tr(heading[0]), tr(heading[1]), true),
@@ -910,7 +1075,15 @@ const screens = {
           : foot(
               link(tr("Not now"), () => go("access", "later")),
               primary(
-                tr(mac() ? "Open System Settings" : "Choose a screen"),
+                tr(
+                  mac()
+                    ? "Open System Settings"
+                    : help
+                      ? "Open the guide"
+                      : prefs.gnome
+                        ? "Choose a screen"
+                        : "Check screen",
+                ),
                 () => openAccess(fine(input) ? "scr" : "ctl"),
               ),
             ),
@@ -921,7 +1094,7 @@ const screens = {
     if (!keys.length) {
       show(
         copy(
-          tr("Open it from the tray"),
+          tr(mac() ? "Open it from the menu bar" : "Open it from the tray"),
           tr(
             "Other apps already use the usual shortcuts. You can choose your own keys in Settings.",
           ),
@@ -1018,7 +1191,11 @@ const screens = {
                 : "Press {keys} whenever you need it. It’s also in your tray and taskbar.",
               { keys: spelled(keys) },
             )
-          : tr("Open it from the tray whenever you need it."),
+          : tr(
+              mac()
+                ? "Open it from the menu bar whenever you need it."
+                : "Open it from the tray whenever you need it.",
+            ),
       ),
       foot(
         prefs.startAtLoginAvailable && toggle,
@@ -1074,12 +1251,23 @@ async function demo(text, canvas, mark, stop) {
 
 /* Voice */
 async function withoutVoice() {
-  prefs = await sky.invoke("set", "voice", false);
+  const visit = ++token;
+  const saved = await sky.invoke("set", "voice", false);
+  if (visit !== token) return;
+  prefs = saved;
   go("ai");
 }
 async function askMicrophone() {
-  if (!prefs.voice) prefs = await sky.invoke("set", "voice", true);
-  prefs.permissions = await sky.invoke("permissions", "askMic");
+  const visit = ++token;
+  let saved = prefs;
+  if (prefs.platform === "linux" && !prefs.packagedVoice)
+    saved = await sky.invoke("set", "localVoice", true);
+  if (visit !== token) return;
+  if (!saved.voice) saved = await sky.invoke("set", "voice", true);
+  if (visit !== token) return;
+  const permissions = await sky.invoke("permissions", "askMic");
+  if (visit !== token) return;
+  prefs = { ...saved, permissions };
   if (mac() && prefs.permissions.mic !== "ready") return go("mic", "mic");
   go("voice");
 }
@@ -1138,16 +1326,24 @@ function heard({ text, scroll, failed, reason }) {
 
 /* Access */
 async function openAccess(kind) {
-  asked = true;
+  const visit = token;
   try {
-    prefs.permissions = await sky.invoke(
-      "permissions",
-      kind === "ctl" ? "input" : "screen",
-    );
+    const action = kind === "ctl" ? "input" : "screen";
+    const help = prefs.permissions[action] === "help";
+    const permissions = await sky.invoke("permissions", help ? "help" : action);
+    if (visit !== token) return;
+    prefs.permissions = permissions;
     if (mac()) await sky.invoke("setup", "helper", kind);
-    else go("access");
+    else {
+      if (help) return go("access", "later");
+      // Closing the test stream leaves the permission at "test". Remember
+      // the result only while this step is open.
+      accessChecked =
+        prefs.gnome || (prefs.platform === "linux" && action === "screen");
+      go("access");
+    }
   } catch {
-    go("access", "later");
+    if (visit === token) go("access", "later");
   }
 }
 
@@ -1252,8 +1448,15 @@ document.onkeydown = (event) => {
 // System Settings may have changed something while this window was away.
 window.addEventListener("focus", async () => {
   if (!prefs) return;
+  if (step === "mic" && guideVisit === token) {
+    guideVisit = undefined;
+    return go("mic", trouble);
+  }
+  const visit = token;
   const before = JSON.stringify(prefs.permissions);
-  prefs = await sky.invoke("settings");
+  const saved = await sky.invoke("settings");
+  if (visit !== token) return;
+  prefs = saved;
   if (step === "access" && JSON.stringify(prefs.permissions) !== before)
     go("access", trouble);
 });
